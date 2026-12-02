@@ -350,12 +350,7 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
     match hello.purpose.clone() {
         Purpose::Send { items } => {
             let Ok(recv_permit) = inner.recv_sem.clone().try_acquire_owned() else {
-                let decline = Answer {
-                    accept: false,
-                    reason: Some("the device is busy with other transfers".to_string()),
-                    resume: Vec::new(),
-                };
-                let _ = proto::write_frame(&mut ctl_send, &decline).await;
+                write_decline_and_close(&conn, &mut ctl_send, "the device is busy with other transfers").await;
                 return Ok(());
             };
             let tid = inner.next_id();
@@ -384,6 +379,13 @@ impl std::fmt::Display for Declined {
 }
 impl std::error::Error for Declined {}
 
+async fn write_decline_and_close(conn: &quinn::Connection, ctl_send: &mut quinn::SendStream, reason: &str) {
+    let decline = Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new() };
+    let _ = proto::write_frame(ctl_send, &decline).await;
+    let _ = ctl_send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn receive(
     inner: &Arc<Inner>,
@@ -410,21 +412,20 @@ async fn receive_with_idle_timeout(
     items: Vec<Item>,
     idle_timeout: Duration,
 ) -> anyhow::Result<Vec<String>> {
-    let decline = |reason: &str| Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new() };
     if items.iter().any(|i| proto::safe_parts(&i.path).is_none()) {
-        proto::write_frame(ctl_send, &decline("a file name is not allowed")).await?;
+        write_decline_and_close(conn, ctl_send, "a file name is not allowed").await;
         return Err(Declined.into());
     }
     let checked_total = match checked_offer_totals(&items) {
         Ok(t) => t,
         Err(reason) => {
-            proto::write_frame(ctl_send, &decline(reason)).await?;
+            write_decline_and_close(conn, ctl_send, reason).await;
             return Err(Declined.into());
         }
     };
     let trusted = inner.trusts(fp);
     if inner.visibility() == Visibility::Trusted && !trusted {
-        proto::write_frame(ctl_send, &decline("the device only takes files from its trusted devices")).await?;
+        write_decline_and_close(conn, ctl_send, "the device only takes files from its trusted devices").await;
         return Err(Declined.into());
     }
     // the destination: a trusted device's files go straight to the inbox when the app says so (up to the 24h cap); everything else is asked
@@ -463,7 +464,7 @@ async fn receive_with_idle_timeout(
             total_bytes: checked_total,
         };
         if !inner.begin_asking(&hello.id) {
-            proto::write_frame(ctl_send, &decline("the device is busy with other offers")).await?;
+            write_decline_and_close(conn, ctl_send, "the device is busy with other offers").await;
             return Err(Declined.into());
         }
         let rx = inner.ask(offer);
@@ -472,7 +473,7 @@ async fn receive_with_idle_timeout(
         answer
     };
     let Some(dest) = dest else {
-        proto::write_frame(ctl_send, &decline("declined")).await?;
+        write_decline_and_close(conn, ctl_send, "declined").await;
         return Err(Declined.into());
     };
     tokio::fs::create_dir_all(&dest).await.with_context(|| format!("cannot make {}", dest.display()))?;
@@ -490,7 +491,7 @@ async fn receive_with_idle_timeout(
     if let Some((available, volume_total)) = disk_space(&dest) {
         let need = checked_total.saturating_sub(staged_checked);
         if !fits_disk(need, available, volume_total) {
-            proto::write_frame(ctl_send, &decline("not enough free disk space")).await?;
+            write_decline_and_close(conn, ctl_send, "not enough free disk space").await;
             return Err(Declined.into());
         }
     }
