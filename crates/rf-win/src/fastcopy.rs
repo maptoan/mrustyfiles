@@ -728,7 +728,9 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
                         Ok(()) => {
                             done.lock().unwrap().push(i);
                             if let Some((jr, ix)) = &journal {
-                                jr.done(ix[i]);
+                                if let Some(&j_idx) = ix.get(i) {
+                                    jr.done(j_idx);
+                                }
                             }
                         }
                         Err(e) => {
@@ -1061,11 +1063,8 @@ pub fn discard(journal: &Path) {
 /// time; byte for byte when the job verifies fully: that happens in `finish` for every file,
 /// skipped or not). Anything else at a destination is a partial copy from the cut, and is
 /// replaced (through a temporary name, as always). Moves delete sources only after the check.
-pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
-    let Some(l) = load(journal) else {
-        discard(journal);
-        return Ok(true);
-    };
+fn plan_resume(journal: &Path) -> Option<(Loaded, Plan, Vec<(PathBuf, PathBuf)>, Vec<usize>, Vec<usize>)> {
+    let l = load(journal)?;
     let tag = journal.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut p = Plan::default();
     let mut finished: HashSet<usize> = HashSet::new();
@@ -1094,9 +1093,13 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     }
     let mut already = Vec::new();
     let mut index = Vec::new();
+    let mut conflict_ix = Vec::new();
     for (i, mut j) in jobs.into_iter().enumerate() {
-        let src_there = std::fs::symlink_metadata(&j.src).is_ok();
-        let dst_there = std::fs::symlink_metadata(&j.dst).is_ok();
+        p.taken.insert(key(&j.dst));
+        let src_meta = std::fs::symlink_metadata(&j.src).ok();
+        let dst_meta = std::fs::symlink_metadata(&j.dst).ok();
+        let src_there = src_meta.is_some();
+        let dst_there = dst_meta.is_some();
         match j.op {
             Op::Rename => {
                 if !src_there {
@@ -1107,11 +1110,31 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                 let tmp = part_name(&j.dst, &tag);
                 if !src_there {
                     let _ = std::fs::remove_file(&tmp);
-                    continue; // a move that already deleted it: its copy checked out then
+                    log::warn!("fastcopy: resume source missing: {}", j.src.display());
+                    p.whole.push(j.src);
+                    continue;
                 }
                 if dst_there && (finished.contains(&i) || same_meta(&j.src, &j.dst)) {
                     let _ = std::fs::remove_file(&tmp);
                     already.push((j.src.clone(), j.dst.clone()));
+                    continue;
+                }
+                if !j.replace && dst_there {
+                    let _ = std::fs::remove_file(&tmp);
+                    let (sm, dm) = (src_meta.as_ref().unwrap(), dst_meta.as_ref().unwrap());
+                    use std::os::windows::fs::MetadataExt;
+                    let c = Conflict {
+                        src: j.src.clone(),
+                        dst: j.dst.clone(),
+                        src_dir: sm.is_dir(),
+                        dst_dir: dm.is_dir(),
+                        src_size: if sm.is_dir() { 0 } else { sm.len() },
+                        dst_size: if dm.is_dir() { 0 } else { dm.file_size() },
+                        src_time: sm.modified().ok(),
+                        dst_time: dm.modified().ok(),
+                    };
+                    p.conflicts.push((c, j));
+                    conflict_ix.push(i);
                     continue;
                 }
                 if j.size >= RESTARTABLE_MIN && (if j.replace { std::fs::symlink_metadata(&tmp).is_ok() } else { dst_there }) {
@@ -1119,13 +1142,49 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                     j.resume = true;
                 } else {
                     let _ = std::fs::remove_file(&tmp);
-                    // a small partial copy from the cut (or a file the plan replaces): again
-                    j.replace = j.replace || dst_there;
                 }
             }
         }
         index.push(i);
         p.jobs.push(j);
+    }
+    Some((l, p, already, index, conflict_ix))
+}
+
+pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    let Some((l, mut p, already, mut index, conflict_ix)) = plan_resume(journal) else {
+        discard(journal);
+        return Ok(true);
+    };
+    if !p.conflicts.is_empty() {
+        let list: Vec<Conflict> = p.conflicts.iter().map(|c| c.0.clone()).collect();
+        let answers = match &tracker.ask {
+            Some(ask) => ask(&list),
+            None => Some(vec![Resolve::KeepBoth; list.len()]),
+        };
+        let Some(answers) = answers else {
+            return Ok(false);
+        };
+        let conflicts = std::mem::take(&mut p.conflicts);
+        for (((c, mut job), j_idx), r) in conflicts.into_iter().zip(conflict_ix).zip(answers.iter().copied()) {
+            let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
+            match r {
+                Resolve::Skip => {}
+                Resolve::Replace => {
+                    job.replace = true;
+                    p.undo.push((job.src.clone(), job.dst.clone()));
+                    p.jobs.push(job);
+                    index.push(j_idx);
+                }
+                Resolve::KeepBoth => {
+                    let dst = p.free_name(&c.dst, c.src_dir);
+                    p.taken.insert(key(&dst));
+                    p.undo.push((job.src.clone(), dst.clone()));
+                    p.jobs.push(Job { dst, ..job });
+                    index.push(j_idx);
+                }
+            }
+        }
     }
     // a clean journal (no torn tail) to go on recording into
     let w = crate::journal::rewrite(journal, &l.records)?;
@@ -1445,14 +1504,77 @@ mod tests {
         let found = interrupted().into_iter().find(|i| i.journal == journal).expect("the cut job is found");
         assert_eq!(found.dest, dst);
         assert!(found.done > 0 && found.done < found.files);
-        // resume: nothing is asked (an `ask` that panics proves it)
+        // resume: pre-resolved replace job is not asked again; unexpected partial at dst with replace=false IS asked
+        let partial_dst = partial.dst.clone();
         let mut t2 = tracker();
-        t2.ask = Some(Box::new(|_| panic!("resume must not ask")));
+        t2.ask = Some(Box::new(move |cs| {
+            assert_eq!(cs.len(), 1);
+            assert_eq!(cs[0].dst, partial_dst);
+            Some(vec![Resolve::Replace])
+        }));
         assert!(resume(&journal, Arc::new(t2)).unwrap());
         same(&src, &dst.join("kaynak"));
         assert!(!journal.exists(), "the journal is removed once the job is done");
         let leftovers = std::fs::read_dir(dst.join("kaynak")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".rfpart")).count();
         assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn resume_conflicts_on_unexpected_dest_when_not_replacing() {
+        let b = base("resume-conflict");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let src_file = src.join("a.txt");
+        std::fs::write(&src_file, b"source-data").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test-b09a"));
+        let p = plan(std::slice::from_ref(&src_file), &dst, false);
+        assert!(p.conflicts.is_empty());
+        let jr = journal_start(Transfer::Copy, false, Verify::Quick, std::slice::from_ref(&src_file), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        jr.sync();
+        drop(jr);
+
+        // Simulate a different file appearing at dst after crash.
+        let dst_file = dst.join("a.txt");
+        std::fs::write(&dst_file, b"precious-existing").unwrap();
+
+        let (_, rp, _, _, _) = plan_resume(&journal).expect("plan_resume");
+        assert_eq!(rp.conflicts.len(), 1);
+        assert_eq!(rp.conflicts[0].0.dst, dst_file);
+        assert!(!rp.conflicts[0].1.replace, "must never flip replace=true silently");
+
+        let t = answering(Resolve::Skip);
+        assert!(resume(&journal, Arc::new(t)).unwrap());
+        assert_eq!(std::fs::read(&dst_file).unwrap(), b"precious-existing");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn resume_missing_copy_source_records_leftover() {
+        let b = base("resume-missing");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let src_file = src.join("gone.txt");
+        std::fs::write(&src_file, b"bye").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test-b09b"));
+        let p = plan(std::slice::from_ref(&src_file), &dst, false);
+        let jr = journal_start(Transfer::Copy, false, Verify::Quick, std::slice::from_ref(&src_file), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        jr.sync();
+        drop(jr);
+
+        // Source disappears before resume.
+        std::fs::remove_file(&src_file).unwrap();
+
+        let (_, rp, _, _, _) = plan_resume(&journal).expect("plan_resume");
+        assert_eq!(rp.whole, vec![src_file.clone()], "missing copy source must be recorded as leftover");
+        let res = resume(&journal, Arc::new(tracker()));
+        assert!(res.is_err(), "missing copy source must not silently succeed");
         let _ = std::fs::remove_dir_all(&b);
     }
 
