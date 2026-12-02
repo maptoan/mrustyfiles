@@ -1200,7 +1200,7 @@ mod tests {
         assert_eq!(safe_unix_mode(0o1777), 0o1777);
     }
 
-    async fn setup_raw_pair(auto_accept: bool) -> (tempfile::TempDir, tempfile::TempDir, Arc<Inner>, quinn::Connection, quinn::Connection, Hello) {
+    async fn setup_raw_pair(auto_accept: bool) -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir, quinn::Endpoint, Arc<Inner>, quinn::Connection, quinn::Connection, Hello) {
         let recv_state = tempfile::tempdir().unwrap();
         let recv_inbox = tempfile::tempdir().unwrap();
         let recv_inner = Inner::new_for_test(recv_state.path(), recv_inbox.path(), auto_accept);
@@ -1228,12 +1228,12 @@ mod tests {
             os: "test".into(),
             purpose: Purpose::Send { items: Vec::new() },
         };
-        (recv_state, recv_inbox, recv_inner, server_conn, client_conn, hello)
+        (recv_state, recv_inbox, send_state, send_ep, recv_inner, server_conn, client_conn, hello)
     }
 
     #[tokio::test]
     async fn offer_overflow_is_declined_over_quic() {
-        let (_st, _inb, recv_inner, server_conn, client_conn, mut hello) = setup_raw_pair(true).await;
+        let (_st, _inb, _send_st, _send_ep, recv_inner, server_conn, client_conn, mut hello) = setup_raw_pair(true).await;
         let items = vec![
             Item { path: "a.bin".into(), size: u64::MAX, ..Default::default() },
             Item { path: "b.bin".into(), size: 1, ..Default::default() },
@@ -1248,15 +1248,15 @@ mod tests {
         });
         let (mut cs, mut cr) = client_conn.open_bi().await.unwrap();
         proto::write_frame(&mut cs, &hello).await.unwrap();
-        let ans: Answer = proto::read_frame(&mut cr).await.unwrap();
+        let ans: Answer = tokio::time::timeout(Duration::from_secs(5), proto::read_frame(&mut cr)).await.expect("timed out reading Answer").unwrap();
         assert!(!ans.accept);
         assert_eq!(ans.reason.as_deref(), Some("transfer size overflow"));
-        assert!(srv.await.unwrap().is_err());
+        assert!(tokio::time::timeout(Duration::from_secs(5), srv).await.expect("timed out waiting for server").unwrap().is_err());
     }
 
     #[tokio::test]
     async fn duplicate_header_index_aborts_receive_session() {
-        let (_st, inbox, recv_inner, server_conn, client_conn, mut hello) = setup_raw_pair(true).await;
+        let (_st, inbox, _send_st, _send_ep, recv_inner, server_conn, client_conn, mut hello) = setup_raw_pair(true).await;
         let items = vec![
             Item { path: "a.txt".into(), size: 3, ..Default::default() },
             Item { path: "b.txt".into(), size: 3, ..Default::default() },
@@ -1271,7 +1271,7 @@ mod tests {
         });
         let (mut cs, mut cr) = client_conn.open_bi().await.unwrap();
         proto::write_frame(&mut cs, &hello).await.unwrap();
-        let ans: Answer = proto::read_frame(&mut cr).await.unwrap();
+        let ans: Answer = tokio::time::timeout(Duration::from_secs(5), proto::read_frame(&mut cr)).await.expect("timed out reading Answer").unwrap();
         assert!(ans.accept);
 
         for _ in 0..2 {
@@ -1280,14 +1280,14 @@ mod tests {
             u.write_all(b"abc").await.unwrap();
             u.finish().unwrap();
         }
-        let err = srv.await.unwrap().unwrap_err();
+        let err = tokio::time::timeout(Duration::from_secs(5), srv).await.expect("timed out waiting for server").unwrap().unwrap_err();
         assert!(format!("{err:#}").contains("duplicate file index"), "{err:#}");
         assert!(!inbox.path().join("a.txt").exists());
     }
 
     #[tokio::test]
     async fn accept_uni_idle_timeout_aborts_stalled_sender() {
-        let (_st, _inb, recv_inner, server_conn, client_conn, mut hello) = setup_raw_pair(true).await;
+        let (_st, _inb, _send_st, _send_ep, recv_inner, server_conn, client_conn, mut hello) = setup_raw_pair(true).await;
         let items = vec![Item { path: "a.txt".into(), size: 3, ..Default::default() }];
         hello.purpose = Purpose::Send { items: items.clone() };
         let fp = crate::tls::peer_fingerprint(&server_conn).unwrap();
@@ -1299,10 +1299,10 @@ mod tests {
         });
         let (mut cs, mut cr) = client_conn.open_bi().await.unwrap();
         proto::write_frame(&mut cs, &hello).await.unwrap();
-        let ans: Answer = proto::read_frame(&mut cr).await.unwrap();
+        let ans: Answer = tokio::time::timeout(Duration::from_secs(5), proto::read_frame(&mut cr)).await.expect("timed out reading Answer").unwrap();
         assert!(ans.accept);
         // Sender intentionally opens no uni stream
-        let err = srv.await.unwrap().unwrap_err();
+        let err = tokio::time::timeout(Duration::from_secs(5), srv).await.expect("timed out waiting for server").unwrap().unwrap_err();
         assert!(format!("{err:#}").contains("sender stopped opening file streams"), "{err:#}");
     }
 }
