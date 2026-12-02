@@ -345,3 +345,47 @@ fn pairing_started_on_both_devices_at_once_asks_once_and_pairs() {
     assert_eq!(a.nearby.trusted().len(), 1);
     assert_eq!(b.nearby.trusted().len(), 1);
 }
+
+#[test]
+fn pairing_semaphore_one_at_a_time_and_ip_cooldown() {
+    let a = device("A", false);
+    let b = device("B", false);
+    let c = device("C", false);
+    c.nearby.set_visibility(Visibility::Everyone);
+
+    // A starts pairing with C: C shows one pairing prompt
+    a.nearby.pair_with_address(addr(&c), c.nearby.id()).unwrap();
+    let Ev::Code(peer_on_c, _) = next(&c.events) else { panic!("C did not show code for A") };
+    assert_eq!(peer_on_c, a.nearby.id());
+    let Ev::Code(..) = next(&a.events) else { panic!("A did not show code") };
+
+    let expect_declined_soon = |rx: &Receiver<Ev>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_code = false;
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let ev = rx.recv_timeout(rem).expect("pairing was not declined promptly");
+            match ev {
+                Ev::Code(..) if !saw_code => saw_code = true,
+                Ev::Paired(_, false) => return,
+                other => panic!("unexpected event while expecting decline: {other:?}"),
+            }
+        }
+    };
+
+    // While A is waiting, B tries to pair with C -> declined immediately by global pairing semaphore = 1
+    b.nearby.pair_with_address(addr(&c), c.nearby.id()).unwrap();
+    expect_declined_soon(&b.events);
+    assert!(c.events.recv_timeout(Duration::from_millis(300)).is_err(), "C was bothered by a second pairing");
+
+    // C rejects A -> A's source IP enters cooldown
+    a.nearby.confirm_pairing(c.nearby.id(), true);
+    c.nearby.confirm_pairing(a.nearby.id(), false);
+    assert!(matches!(next(&a.events), Ev::Paired(_, false)));
+    assert!(matches!(next(&c.events), Ev::Paired(_, false)));
+
+    // Immediate retry from A (same IP) is rejected by cooldown without bothering C
+    a.nearby.pair_with_address(addr(&c), c.nearby.id()).unwrap();
+    expect_declined_soon(&a.events);
+    assert!(c.events.recv_timeout(Duration::from_millis(300)).is_err(), "C was bothered during IP cooldown");
+}

@@ -23,6 +23,90 @@ const CONNECT: Duration = Duration::from_secs(6);
 pub const PART: &str = ".ferrying";
 /// A transfer that moved less than this tells nothing about the speed.
 const SPEED_FROM_TRANSFER_MIN: u64 = 4 << 20;
+pub const MAX_OFFER_ITEMS: usize = 50_000;
+pub const MAX_OFFER_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+const MAX_RECV_FILES_IN_FLIGHT: usize = 8;
+const RECV_FILE_CHANNEL: usize = 32;
+const ACCEPT_UNI_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_SESSION_DURATION: Duration = Duration::from_secs(4 * 3600);
+const DISK_MARGIN_MIN: u64 = 256 * 1024 * 1024;
+
+pub(crate) fn checked_offer_totals(items: &[Item]) -> Result<u64, &'static str> {
+    if items.len() > MAX_OFFER_ITEMS {
+        return Err("too many items in offer");
+    }
+    let total = items
+        .iter()
+        .try_fold(0u64, |acc, i| acc.checked_add(i.size))
+        .ok_or("transfer size overflow")?;
+    if total > MAX_OFFER_BYTES {
+        return Err("transfer exceeds maximum allowed size");
+    }
+    Ok(total)
+}
+
+pub(crate) fn sum_clamped_resume(items: &[Item], resume: &[u64]) -> u64 {
+    items
+        .iter()
+        .zip(resume.iter())
+        .fold(0u64, |acc, (item, &off)| acc.saturating_add(off.min(item.size)))
+}
+
+pub(crate) fn fits_disk(need: u64, available: u64, volume_total: u64) -> bool {
+    let margin = (volume_total / 50).max(DISK_MARGIN_MIN);
+    need.checked_add(margin).is_some_and(|required| available >= required)
+}
+
+#[cfg(windows)]
+fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut avail), Some(&mut total), None) };
+    ok.ok().map(|()| (avail, total))
+}
+
+#[cfg(unix)]
+fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 { stat.f_frsize as u64 } else { stat.f_bsize as u64 };
+    let avail = (stat.f_bavail as u64).saturating_mul(frsize);
+    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    Some((avail, total))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn disk_space(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(windows)]
+fn mark_zone_identifier(stage: &Path) {
+    let mut s = stage.as_os_str().to_owned();
+    s.push(":Zone.Identifier");
+    if let Err(e) = std::fs::write(s, b"[ZoneTransfer]\r\nZoneId=3\r\n") {
+        log::info!("nearby: cannot write Zone.Identifier for {}: {e}", stage.display());
+    }
+}
+
+#[cfg(not(windows))]
+fn mark_zone_identifier(_stage: &Path) {}
+
+#[cfg(unix)]
+fn safe_unix_mode(mode: u32) -> u32 {
+    mode & 0o7777 & !0o6000
+}
 
 // ------------------------------------------------------------------------------------------------------------------------- sending
 
@@ -116,8 +200,11 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     if !answer.accept {
         bail!("{}", answer.reason.unwrap_or_else(|| "the device declined".into()));
     }
-    let total: u64 = items.iter().map(|i| i.size).sum();
-    let resumed = answer.resume.iter().sum::<u64>().min(total);
+    let total: u64 = items
+        .iter()
+        .try_fold(0u64, |acc, i| acc.checked_add(i.size))
+        .ok_or_else(|| anyhow!("transfer size overflow"))?;
+    let resumed = sum_clamped_resume(&items, &answer.resume).min(total);
     let done = Arc::new(AtomicU64::new(resumed));
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
     let started = std::time::Instant::now();
@@ -262,9 +349,14 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
     }
     match hello.purpose.clone() {
         Purpose::Send { items } => {
+            let Ok(recv_permit) = inner.recv_sem.clone().try_acquire_owned() else {
+                write_decline_and_close(&conn, &mut ctl_send, "the device is busy with other transfers").await;
+                return Ok(());
+            };
             let tid = inner.next_id();
             inner.track(tid, conn.clone());
             let r = receive(&inner, tid, &conn, &mut ctl_send, &mut ctl_recv, &hello, &fp, items).await;
+            drop(recv_permit);
             inner.forget_transfer(tid);
             let declined = matches!(&r, Err(e) if e.downcast_ref::<Declined>().is_some());
             if !declined {
@@ -287,6 +379,13 @@ impl std::fmt::Display for Declined {
 }
 impl std::error::Error for Declined {}
 
+async fn write_decline_and_close(conn: &quinn::Connection, ctl_send: &mut quinn::SendStream, reason: &str) {
+    let decline = Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new() };
+    let _ = proto::write_frame(ctl_send, &decline).await;
+    let _ = ctl_send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn receive(
     inner: &Arc<Inner>,
@@ -298,17 +397,38 @@ async fn receive(
     fp: &str,
     items: Vec<Item>,
 ) -> anyhow::Result<Vec<String>> {
-    let decline = |reason: &str| Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new() };
+    receive_with_idle_timeout(inner, tid, conn, ctl_send, ctl_recv, hello, fp, items, ACCEPT_UNI_IDLE_TIMEOUT).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn receive_with_idle_timeout(
+    inner: &Arc<Inner>,
+    tid: u64,
+    conn: &quinn::Connection,
+    ctl_send: &mut quinn::SendStream,
+    ctl_recv: &mut quinn::RecvStream,
+    hello: &Hello,
+    fp: &str,
+    items: Vec<Item>,
+    idle_timeout: Duration,
+) -> anyhow::Result<Vec<String>> {
     if items.iter().any(|i| proto::safe_parts(&i.path).is_none()) {
-        proto::write_frame(ctl_send, &decline("a file name is not allowed")).await?;
+        write_decline_and_close(conn, ctl_send, "a file name is not allowed").await;
         return Err(Declined.into());
     }
+    let checked_total = match checked_offer_totals(&items) {
+        Ok(t) => t,
+        Err(reason) => {
+            write_decline_and_close(conn, ctl_send, reason).await;
+            return Err(Declined.into());
+        }
+    };
     let trusted = inner.trusts(fp);
     if inner.visibility() == Visibility::Trusted && !trusted {
-        proto::write_frame(ctl_send, &decline("the device only takes files from its trusted devices")).await?;
+        write_decline_and_close(conn, ctl_send, "the device only takes files from its trusted devices").await;
         return Err(Declined.into());
     }
-    // the destination: a trusted device's files go straight to the inbox when the app says so; everything else is asked
+    // the destination: a trusted device's files go straight to the inbox when the app says so (up to the 24h cap); everything else is asked
     let mut names: Vec<String> = Vec::new();
     for i in &items {
         let top = i.path.split('/').next().unwrap_or_default().to_string();
@@ -316,7 +436,8 @@ async fn receive(
             names.push(top);
         }
     }
-    let dest = if trusted && inner.cfg.auto_accept_trusted {
+    let auto_accept = trusted && inner.cfg.auto_accept_trusted && inner.try_auto_accept(&hello.id, checked_total);
+    let dest = if auto_accept {
         let offer = Offer {
             id: 0,
             transfer: tid,
@@ -326,7 +447,7 @@ async fn receive(
             trusted,
             names,
             file_count: items.iter().filter(|i| i.is_file()).count() as u64,
-            total_bytes: items.iter().map(|i| i.size).sum(),
+            total_bytes: checked_total,
         };
         inner.listener.receiving(offer);
         Some(PathBuf::from(&inner.cfg.inbox))
@@ -340,10 +461,10 @@ async fn receive(
             trusted,
             names,
             file_count: items.iter().filter(|i| i.is_file()).count() as u64,
-            total_bytes: items.iter().map(|i| i.size).sum(),
+            total_bytes: checked_total,
         };
         if !inner.begin_asking(&hello.id) {
-            proto::write_frame(ctl_send, &decline("the device is busy with other offers")).await?;
+            write_decline_and_close(conn, ctl_send, "the device is busy with other offers").await;
             return Err(Declined.into());
         }
         let rx = inner.ask(offer);
@@ -352,10 +473,12 @@ async fn receive(
         answer
     };
     let Some(dest) = dest else {
-        proto::write_frame(ctl_send, &decline("declined")).await?;
+        write_decline_and_close(conn, ctl_send, "declined").await;
         return Err(Declined.into());
     };
     tokio::fs::create_dir_all(&dest).await.with_context(|| format!("cannot make {}", dest.display()))?;
+    let dest_mutex = inner.dest_lock(&dest);
+    let _dest_guard = dest_mutex.lock().await;
     let targets = targets(&dest, &items);
     // everything is written at its staging path and takes its real name only once the whole transfer checks out
     let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
@@ -364,21 +487,45 @@ async fn receive(
         .zip(&stages)
         .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
         .collect();
+    let staged_checked = sum_clamped_resume(&items, &resume);
+    if let Some((available, volume_total)) = disk_space(&dest) {
+        let need = checked_total.saturating_sub(staged_checked);
+        if !fits_disk(need, available, volume_total) {
+            write_decline_and_close(conn, ctl_send, "not enough free disk space").await;
+            return Err(Declined.into());
+        }
+    }
     proto::write_frame(ctl_send, &Answer { accept: true, reason: None, resume: resume.clone() }).await?;
     let started = std::time::Instant::now();
 
-    let total: u64 = items.iter().map(|i| i.size).sum();
-    let done = Arc::new(AtomicU64::new(resume.iter().sum()));
+    let total = checked_total;
+    let done = Arc::new(AtomicU64::new(staged_checked));
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
     let files = items.iter().filter(|i| i.is_file()).count();
     let stages = Arc::new(stages);
-    let mut tasks = Vec::new();
+    let sizes: Arc<Vec<u64>> = Arc::new(items.iter().map(|i| i.size).collect());
+    let file_sem = Arc::new(tokio::sync::Semaphore::new(MAX_RECV_FILES_IN_FLIGHT));
+    let seen_indices = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<u32>::new()));
+    let session_deadline = tokio::time::Instant::now() + MAX_SESSION_DURATION;
+    let mut join_set = tokio::task::JoinSet::new();
     for _ in 0..files {
-        let mut stream = conn.accept_uni().await?;
-        let (stages, done) = (stages.clone(), done.clone());
-        let sizes: Vec<u64> = items.iter().map(|i| i.size).collect();
-        tasks.push(tokio::spawn(async move {
-            let header: FileHeader = proto::read_frame(&mut stream).await?;
+        let permit = tokio::time::timeout_at(session_deadline, file_sem.clone().acquire_owned())
+            .await
+            .map_err(|_| anyhow!("transfer session timed out"))??;
+        let accept_deadline = session_deadline.min(tokio::time::Instant::now() + idle_timeout);
+        let mut stream = tokio::time::timeout_at(accept_deadline, conn.accept_uni())
+            .await
+            .map_err(|_| anyhow!("sender stopped opening file streams"))??;
+        let (stages, sizes, done, seen_indices) = (stages.clone(), sizes.clone(), done.clone(), seen_indices.clone());
+        join_set.spawn(async move {
+            let _permit = permit;
+            let header: FileHeader = tokio::time::timeout(idle_timeout, proto::read_frame(&mut stream))
+                .await
+                .map_err(|_| anyhow!("file header timed out"))??;
+            {
+                let mut seen = seen_indices.lock().unwrap_or_else(|e| e.into_inner());
+                anyhow::ensure!(seen.insert(header.index), "duplicate file index {}", header.index);
+            }
             let index = header.index as usize;
             let stage = stages.get(index).ok_or_else(|| anyhow!("no item {index}"))?;
             anyhow::ensure!(header.offset <= sizes[index], "offset past the end");
@@ -388,7 +535,7 @@ async fn receive(
             // the file is written, and hashed as it is written, on a thread of its own (the network hands over small pieces: one
             // trip to the runtime's file threads each cost a fifth of the speed, and hashing it all again at the end took minutes)
             let offset = header.offset;
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(RECV_FILE_CHANNEL);
             let path = stage.clone();
             let writer = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
                 use std::io::{Read as _, Seek as _, Write as _};
@@ -430,15 +577,17 @@ async fn receive(
             drop(tx);
             let hash = writer.await??;
             anyhow::Ok((index, hash))
-        }));
+        });
     }
     let mut got_hashes = std::collections::HashMap::new();
-    for t in tasks {
-        let (index, hash) = t.await??;
-        got_hashes.insert(index, hash);
+    while let Some(res) = join_set.join_next().await {
+        let (index, hash) = res??;
+        anyhow::ensure!(got_hashes.insert(index, hash).is_none(), "duplicate file index {index}");
     }
     ticker.store(true, Ordering::Relaxed);
-    let Done { hashes } = proto::read_frame(ctl_recv).await?;
+    let Done { hashes } = tokio::time::timeout_at(session_deadline, proto::read_frame(ctl_recv))
+        .await
+        .map_err(|_| anyhow!("transfer confirmation timed out"))??;
     // every file is checked; a damaged one is thrown away, so the next attempt sends it again instead of going on from its end
     let mut failure = None;
     for (index, item) in items.iter().enumerate() {
@@ -457,6 +606,7 @@ async fn receive(
             failure = Some(format!("{} arrived damaged", item.path));
             continue;
         }
+        mark_zone_identifier(stage);
         keep_attributes(stage, item);
     }
     // links last: none exists while files are written, so no file can be written through one
@@ -490,7 +640,7 @@ async fn receive(
     }
     let outcome = Outcome { ok: failure.is_none(), error: failure.clone() };
     proto::write_frame(ctl_send, &outcome).await?;
-    let moved = total.saturating_sub(resume.iter().sum());
+    let moved = total.saturating_sub(staged_checked);
     if failure.is_none() && moved >= SPEED_FROM_TRANSFER_MIN {
         inner.note_speed(&hello.id, rate(moved, started.elapsed().as_micros() as u64), EstimateSource::Transfer, rtt_ms(conn));
     }
@@ -525,7 +675,7 @@ pub fn targets(dest: &Path, items: &[Item]) -> Vec<PathBuf> {
                 let parent = p.parent().map(Path::to_path_buf).unwrap_or_default();
                 for n in 2.. {
                     let candidate = parent.join(numbered(&name, n));
-                    if (parts.len() > 1 || !candidate.exists()) && taken.insert(candidate.to_string_lossy().to_lowercase()) {
+                    if (parts.len() > 1 || !path_exists(&candidate)) && taken.insert(candidate.to_string_lossy().to_lowercase()) {
                         p = candidate;
                         break;
                     }
@@ -544,11 +694,15 @@ fn numbered(name: &str, n: u32) -> String {
     format!("{stem} ({n}){ext}")
 }
 
+fn path_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 fn free_name(dest: &Path, name: &str) -> String {
-    if !dest.join(name).exists() {
+    if !path_exists(&dest.join(name)) {
         return name.to_string();
     }
-    (2..).map(|n| numbered(name, n)).find(|n| !dest.join(n).exists()).unwrap_or_else(|| name.to_string())
+    (2..).map(|n| numbered(name, n)).find(|n| !path_exists(&dest.join(n))).unwrap_or_else(|| name.to_string())
 }
 
 /// A received file keeps the sender's modification time and, on Unix, its permission bits. Failures are only logged.
@@ -564,7 +718,7 @@ fn keep_attributes(target: &Path, item: &Item) {
     #[cfg(unix)]
     if let Some(mode) = item.mode {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o7777));
+        let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(safe_unix_mode(mode)));
     }
 }
 
@@ -866,6 +1020,29 @@ async fn pair(
         conn.close(2u32.into(), b"not visible");
         bail!("not visible");
     }
+    let remote_ip = conn.remote_address().ip();
+    if !outgoing && inner.is_pair_ip_cooled_down(remote_ip) {
+        conn.close(4u32.into(), b"pairing cooldown");
+        return Ok(());
+    }
+    let _pair_permit = match inner.pair_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            if inner.can_replace_crossing_pairing(peer_id, outgoing) {
+                inner.end_pairing_for_crossing(peer_id);
+                match tokio::time::timeout(Duration::from_millis(200), inner.pair_sem.clone().acquire_owned()).await {
+                    Ok(Ok(p)) => p,
+                    _ => {
+                        conn.close(4u32.into(), b"pairing busy");
+                        return Ok(());
+                    }
+                }
+            } else {
+                conn.close(4u32.into(), b"pairing busy");
+                return Ok(());
+            }
+        }
+    };
     let code = crate::tls::pairing_code(conn).ok_or_else(|| anyhow!("no pairing code"))?;
     let Some((ticket, rx)) = inner.ask_pairing(peer_id, outgoing) else {
         log::info!("nearby: pairing with {peer_id} started both ways at once; the other one goes on");
@@ -873,7 +1050,14 @@ async fn pair(
         return Ok(());
     };
     inner.listener.pairing_code(peer_id.to_string(), code);
-    let mine = match tokio::time::timeout(DECISION, rx).await {
+    let decision = tokio::select! {
+        res = tokio::time::timeout(DECISION, rx) => res,
+        _ = conn.closed() => {
+            inner.end_pairing(peer_id, ticket);
+            return Err(anyhow!("the other device ended the pairing"));
+        }
+    };
+    let mine = match decision {
         Ok(Ok(yes)) => yes,
         // another pairing with the device took this one's place: it asks the user now
         Ok(Err(_)) => {
@@ -886,6 +1070,9 @@ async fn pair(
             false
         }
     };
+    if !mine && !outgoing {
+        inner.record_pair_cooldown(remote_ip);
+    }
     proto::write_frame(send, &PairConfirm { ok: mine }).await?;
     let theirs: PairConfirm = tokio::time::timeout(DECISION, proto::read_frame(recv)).await.map_err(|_| anyhow!("no answer"))??;
     let _ = send.finish();
@@ -952,5 +1139,178 @@ mod tests {
         assert!(!link_stays_inside_of("App.app/x", "a/l/../../y", &links), "through the link a/l");
         assert!(link_stays_inside_of("App.app/x", "a/l", &links), "a link to the link itself is fine");
         assert!(link_stays_inside_of("App.app/x", "a/m/../y", &links), "another folder on the way is fine");
+    }
+
+    #[test]
+    fn checked_offer_totals_rejects_overflow_and_limits() {
+        let overflow = vec![
+            Item { path: "a.bin".into(), size: u64::MAX, ..Default::default() },
+            Item { path: "b.bin".into(), size: 1, ..Default::default() },
+        ];
+        assert_eq!(checked_offer_totals(&overflow), Err("transfer size overflow"));
+
+        let too_many: Vec<Item> = (0..=MAX_OFFER_ITEMS)
+            .map(|i| Item { path: format!("f{i}.txt"), size: 0, ..Default::default() })
+            .collect();
+        assert_eq!(checked_offer_totals(&too_many), Err("too many items in offer"));
+
+        let too_big = vec![Item { path: "huge.bin".into(), size: MAX_OFFER_BYTES + 1, ..Default::default() }];
+        assert_eq!(checked_offer_totals(&too_big), Err("transfer exceeds maximum allowed size"));
+
+        let ok = vec![
+            Item { path: "a.bin".into(), size: 1024, ..Default::default() },
+            Item { path: "b.bin".into(), size: 2048, ..Default::default() },
+        ];
+        assert_eq!(checked_offer_totals(&ok), Ok(3072));
+    }
+
+    #[test]
+    fn sum_clamped_resume_clamps_and_saturates() {
+        let items = vec![
+            Item { path: "a.bin".into(), size: 100, ..Default::default() },
+            Item { path: "b.bin".into(), size: u64::MAX, ..Default::default() },
+            Item { path: "c.bin".into(), size: u64::MAX, ..Default::default() },
+        ];
+        let resume = vec![500, u64::MAX, 50];
+        assert_eq!(sum_clamped_resume(&items, &resume), u64::MAX);
+
+        let normal_items = vec![
+            Item { path: "a.bin".into(), size: 100, ..Default::default() },
+            Item { path: "b.bin".into(), size: 200, ..Default::default() },
+        ];
+        assert_eq!(sum_clamped_resume(&normal_items, &[999, 50]), 150);
+    }
+
+    #[test]
+    fn fits_disk_enforces_margin_256mib_or_2_percent() {
+        let mib256 = 256 * 1024 * 1024;
+        // Small volume (1 GiB): 2% is ~20 MiB, so 256 MiB margin applies
+        let small_vol = 1024 * 1024 * 1024;
+        assert!(fits_disk(100 * 1024 * 1024, 100 * 1024 * 1024 + mib256, small_vol));
+        assert!(!fits_disk(100 * 1024 * 1024, 100 * 1024 * 1024 + mib256 - 1, small_vol));
+
+        // Large volume (100 GiB): 2% is 2 GiB > 256 MiB
+        let large_vol = 100 * 1024 * 1024 * 1024;
+        let two_pct = large_vol / 50;
+        assert!(fits_disk(1024, 1024 + two_pct, large_vol));
+        assert!(!fits_disk(1024, 1024 + two_pct - 1, large_vol));
+
+        // Overflow on need + margin
+        assert!(!fits_disk(u64::MAX, u64::MAX, large_vol));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_unix_mode_strips_setuid_and_setgid() {
+        assert_eq!(safe_unix_mode(0o4755), 0o0755);
+        assert_eq!(safe_unix_mode(0o2755), 0o0755);
+        assert_eq!(safe_unix_mode(0o6755), 0o0755);
+        assert_eq!(safe_unix_mode(0o1777), 0o1777);
+    }
+
+    async fn setup_raw_pair(auto_accept: bool) -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir, quinn::Endpoint, Arc<Inner>, quinn::Connection, quinn::Connection, Hello) {
+        let recv_state = tempfile::tempdir().unwrap();
+        let recv_inbox = tempfile::tempdir().unwrap();
+        let recv_inner = Inner::new_for_test(recv_state.path(), recv_inbox.path(), auto_accept);
+        let recv_addr = recv_inner.endpoint.local_addr().unwrap();
+
+        let send_state = tempfile::tempdir().unwrap();
+        let send_me = crate::identity::Identity::load_or_create(send_state.path()).unwrap();
+        let send_client = crate::tls::client_config(&send_me).unwrap();
+        let send_ep = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+
+        recv_inner.trust_device(&send_me.id, "sender", &send_me.fingerprint);
+
+        let accept_fut = async {
+            let inc = recv_inner.endpoint.accept().await.unwrap();
+            inc.await.unwrap()
+        };
+        let connect_fut = async {
+            send_ep.connect_with(send_client, recv_addr, "rustyfiles").unwrap().await.unwrap()
+        };
+        let (server_conn, client_conn) = tokio::join!(accept_fut, connect_fut);
+        let hello = Hello {
+            proto: proto::PROTOCOL,
+            id: send_me.id.clone(),
+            name: "sender".into(),
+            os: "test".into(),
+            purpose: Purpose::Send { items: Vec::new() },
+        };
+        (recv_state, recv_inbox, send_state, send_ep, recv_inner, server_conn, client_conn, hello)
+    }
+
+    #[tokio::test]
+    async fn offer_overflow_is_declined_over_quic() {
+        let (_st, _inb, _send_st, _send_ep, recv_inner, server_conn, client_conn, mut hello) = setup_raw_pair(true).await;
+        let items = vec![
+            Item { path: "a.bin".into(), size: u64::MAX, ..Default::default() },
+            Item { path: "b.bin".into(), size: 1, ..Default::default() },
+        ];
+        hello.purpose = Purpose::Send { items: items.clone() };
+        let fp = crate::tls::peer_fingerprint(&server_conn).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, mut r) = server_conn.accept_bi().await.unwrap();
+            let h: Hello = proto::read_frame(&mut r).await.unwrap();
+            receive(&recv_inner, 1, &server_conn, &mut s, &mut r, &h, &fp, items).await
+        });
+        let (mut cs, mut cr) = client_conn.open_bi().await.unwrap();
+        proto::write_frame(&mut cs, &hello).await.unwrap();
+        let ans: Answer = tokio::time::timeout(Duration::from_secs(5), proto::read_frame(&mut cr)).await.expect("timed out reading Answer").unwrap();
+        assert!(!ans.accept);
+        assert_eq!(ans.reason.as_deref(), Some("transfer size overflow"));
+        assert!(tokio::time::timeout(Duration::from_secs(5), srv).await.expect("timed out waiting for server").unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn duplicate_header_index_aborts_receive_session() {
+        let (_st, inbox, _send_st, _send_ep, recv_inner, server_conn, client_conn, mut hello) = setup_raw_pair(true).await;
+        let items = vec![
+            Item { path: "a.txt".into(), size: 3, ..Default::default() },
+            Item { path: "b.txt".into(), size: 3, ..Default::default() },
+        ];
+        hello.purpose = Purpose::Send { items: items.clone() };
+        let fp = crate::tls::peer_fingerprint(&server_conn).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, mut r) = server_conn.accept_bi().await.unwrap();
+            let h: Hello = proto::read_frame(&mut r).await.unwrap();
+            receive(&recv_inner, 1, &server_conn, &mut s, &mut r, &h, &fp, items).await
+        });
+        let (mut cs, mut cr) = client_conn.open_bi().await.unwrap();
+        proto::write_frame(&mut cs, &hello).await.unwrap();
+        let ans: Answer = tokio::time::timeout(Duration::from_secs(5), proto::read_frame(&mut cr)).await.expect("timed out reading Answer").unwrap();
+        assert!(ans.accept);
+
+        for _ in 0..2 {
+            let mut u = client_conn.open_uni().await.unwrap();
+            proto::write_frame(&mut u, &FileHeader { index: 0, offset: 0 }).await.unwrap();
+            u.write_all(b"abc").await.unwrap();
+            u.finish().unwrap();
+        }
+        let err = tokio::time::timeout(Duration::from_secs(5), srv).await.expect("timed out waiting for server").unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate file index"), "{err:#}");
+        assert!(!inbox.path().join("a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn accept_uni_idle_timeout_aborts_stalled_sender() {
+        let (_st, _inb, _send_st, _send_ep, recv_inner, server_conn, client_conn, mut hello) = setup_raw_pair(true).await;
+        let items = vec![Item { path: "a.txt".into(), size: 3, ..Default::default() }];
+        hello.purpose = Purpose::Send { items: items.clone() };
+        let fp = crate::tls::peer_fingerprint(&server_conn).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, mut r) = server_conn.accept_bi().await.unwrap();
+            let h: Hello = proto::read_frame(&mut r).await.unwrap();
+            receive_with_idle_timeout(&recv_inner, 1, &server_conn, &mut s, &mut r, &h, &fp, items, Duration::from_millis(150)).await
+        });
+        let (mut cs, mut cr) = client_conn.open_bi().await.unwrap();
+        proto::write_frame(&mut cs, &hello).await.unwrap();
+        let ans: Answer = tokio::time::timeout(Duration::from_secs(5), proto::read_frame(&mut cr)).await.expect("timed out reading Answer").unwrap();
+        assert!(ans.accept);
+        // Sender intentionally opens no uni stream
+        let err = tokio::time::timeout(Duration::from_secs(5), srv).await.expect("timed out waiting for server").unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("sender stopped opening file streams"), "{err:#}");
     }
 }

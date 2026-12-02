@@ -35,6 +35,13 @@ const LINK_MARGIN: f64 = 0.85;
 
 /// Offers waiting for the user at once, from all devices together (one each).
 const MAX_WAITING_OFFERS: usize = 4;
+const MAX_RECV_SESSIONS: usize = 4;
+const MAX_PAIRINGS: usize = 64;
+pub(crate) const PAIR_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(45);
+const MAX_PAIR_COOLDOWNS: usize = 1024;
+pub(crate) const AUTO_ACCEPT_24H_CAP: u64 = 200 * 1024 * 1024 * 1024;
+const AUTO_ACCEPT_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+const MAX_AUTO_ACCEPT_PEERS: usize = 1024;
 
 /// What the app tells the crate once, at start.
 #[derive(Clone, Debug)]
@@ -204,6 +211,11 @@ impl Nearby {
             peers: Mutex::new(HashMap::new()),
             offers: Mutex::new(HashMap::new()),
             pairings: Mutex::new(HashMap::new()),
+            recv_sem: Arc::new(tokio::sync::Semaphore::new(MAX_RECV_SESSIONS)),
+            pair_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            pair_cooldowns: Mutex::new(HashMap::new()),
+            auto_accept_ledger: Mutex::new(AutoAcceptLedger::with_cap(AUTO_ACCEPT_24H_CAP)),
+            dest_locks: Mutex::new(HashMap::new()),
             asking: Mutex::new(HashSet::new()),
             link: Mutex::new((LinkKind::Unknown, 0)),
             known: Mutex::new(HashMap::new()),
@@ -504,6 +516,69 @@ pub(crate) fn crossing_winner(me: &str, peer: &str, outgoing: bool) -> bool {
 }
 
 /// The state the runtime's tasks share.
+pub(crate) struct AutoAcceptLedger {
+    cap: u64,
+    entries: HashMap<String, Vec<(std::time::Instant, u64)>>,
+}
+
+impl AutoAcceptLedger {
+    pub(crate) fn with_cap(cap: u64) -> Self {
+        Self { cap, entries: HashMap::new() }
+    }
+
+    pub(crate) fn try_consume(&mut self, peer_id: &str, bytes: u64, now: std::time::Instant) -> bool {
+        for list in self.entries.values_mut() {
+            list.retain(|(t, _)| now.saturating_duration_since(*t) < AUTO_ACCEPT_WINDOW);
+        }
+        self.entries.retain(|_, list| !list.is_empty());
+        if self.entries.len() >= MAX_AUTO_ACCEPT_PEERS && !self.entries.contains_key(peer_id) {
+            if let Some(oldest_peer) = self
+                .entries
+                .iter()
+                .filter_map(|(k, v)| v.iter().map(|(t, _)| *t).min().map(|t| (k.clone(), t)))
+                .min_by_key(|(_, t)| *t)
+                .map(|(k, _)| k)
+            {
+                self.entries.remove(&oldest_peer);
+            }
+        }
+        let used = self
+            .entries
+            .get(peer_id)
+            .map(|list| list.iter().fold(0u64, |acc, &(_, b)| acc.saturating_add(b)))
+            .unwrap_or(0);
+        let Some(next) = used.checked_add(bytes) else {
+            return false;
+        };
+        if next > self.cap {
+            return false;
+        }
+        self.entries.entry(peer_id.to_string()).or_default().push((now, bytes));
+        true
+    }
+}
+
+pub(crate) fn check_and_prune_cooldowns(map: &mut HashMap<IpAddr, std::time::Instant>, ip: IpAddr, now: std::time::Instant) -> bool {
+    map.retain(|_, &mut until| until > now);
+    map.get(&ip).is_some_and(|&until| until > now)
+}
+
+pub(crate) fn insert_cooldown(
+    map: &mut HashMap<IpAddr, std::time::Instant>,
+    ip: IpAddr,
+    now: std::time::Instant,
+    cooldown: std::time::Duration,
+    max_entries: usize,
+) {
+    map.retain(|_, &mut until| until > now);
+    if map.len() >= max_entries && !map.contains_key(&ip) {
+        if let Some(oldest_ip) = map.iter().min_by_key(|(_, until)| *until).map(|(&k, _)| k) {
+            map.remove(&oldest_ip);
+        }
+    }
+    map.insert(ip, now + cooldown);
+}
+
 pub(crate) struct Inner {
     pub(crate) cfg: Config,
     pub(crate) me: identity::Identity,
@@ -517,6 +592,11 @@ pub(crate) struct Inner {
     peers: Mutex<HashMap<String, discovery::Seen>>,
     offers: Mutex<HashMap<u64, oneshot::Sender<Option<PathBuf>>>>,
     pairings: Mutex<HashMap<String, PairingWait>>,
+    pub(crate) recv_sem: Arc<tokio::sync::Semaphore>,
+    pub(crate) pair_sem: Arc<tokio::sync::Semaphore>,
+    pair_cooldowns: Mutex<HashMap<IpAddr, std::time::Instant>>,
+    auto_accept_ledger: Mutex<AutoAcceptLedger>,
+    dest_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// The devices with an offer waiting for the user: one at a time each, and a few in all, so a device that floods offers is
     /// turned away instead of filling the screen with questions.
     asking: Mutex<HashSet<String>>,
@@ -606,15 +686,53 @@ impl Inner {
     /// Waits for this side's user on a pairing with `peer` over a connection this side opened (`outgoing`) or the peer did. `None`
     /// when another pairing with the same device is waiting already and wins over this one (see [`crossing_winner`]); a waiting one
     /// that loses gets no answer (its receiver ends) and steps back quietly.
+    pub(crate) fn try_auto_accept(&self, peer_id: &str, bytes: u64) -> bool {
+        self.auto_accept_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_consume(peer_id, bytes, std::time::Instant::now())
+    }
+
+    pub(crate) fn dest_lock(&self, dest: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+        let key = std::fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+        let mut map = self.dest_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 64 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))).clone()
+    }
+
+    pub(crate) fn is_pair_ip_cooled_down(&self, ip: IpAddr) -> bool {
+        let mut map = self.pair_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        check_and_prune_cooldowns(&mut map, ip, std::time::Instant::now())
+    }
+
+    pub(crate) fn record_pair_cooldown(&self, ip: IpAddr) {
+        let mut map = self.pair_cooldowns.lock().unwrap_or_else(|e| e.into_inner());
+        insert_cooldown(&mut map, ip, std::time::Instant::now(), PAIR_COOLDOWN, MAX_PAIR_COOLDOWNS);
+    }
+
+    pub(crate) fn can_replace_crossing_pairing(&self, peer: &str, outgoing: bool) -> bool {
+        let map = self.pairings.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(peer).is_some_and(|w| !w.tx.is_closed() && (w.outgoing == outgoing || crossing_winner(&self.me.id, peer, outgoing)))
+    }
+
+    pub(crate) fn end_pairing_for_crossing(&self, peer: &str) {
+        self.pairings.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
+    }
+
     pub(crate) fn ask_pairing(&self, peer: &str, outgoing: bool) -> Option<(u64, oneshot::Receiver<bool>)> {
         let mut map = self.pairings.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(w) = map.get(peer)
-            && !w.tx.is_closed()
-        {
+        map.retain(|_, w| !w.tx.is_closed());
+        if let Some(w) = map.get(peer) {
             // the same way again (Pair pressed again): the newer one; both ways at once: the one both devices pick
             let new_wins = w.outgoing == outgoing || crossing_winner(&self.me.id, peer, outgoing);
             if !new_wins {
                 return None;
+            }
+        } else if map.len() >= MAX_PAIRINGS {
+            if let Some(oldest_peer) = map.iter().min_by_key(|(_, w)| w.ticket).map(|(k, _)| k.clone()) {
+                map.remove(&oldest_peer);
             }
         }
         let (tx, rx) = oneshot::channel();
@@ -769,6 +887,64 @@ impl Inner {
     fn notify_peers(&self) {
         self.listener.peers_changed(self.peer_list());
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(state_dir: &std::path::Path, inbox: &std::path::Path, auto_accept_trusted: bool) -> Arc<Self> {
+        struct NoopListener;
+        impl NearbyListener for NoopListener {
+            fn peers_changed(&self, _: Vec<Peer>) {}
+            fn offer(&self, _: Offer) {}
+            fn receiving(&self, _: Offer) {}
+            fn progress(&self, _: u64, _: u64, _: u64) {}
+            fn finished(&self, _: u64, _: TransferResult) {}
+            fn pairing_code(&self, _: String, _: String) {}
+            fn paired(&self, _: String, _: bool) {}
+            fn visibility_changed(&self, _: Visibility) {}
+            fn speed_measured(&self, _: String, _: SpeedResult) {}
+            fn status(&self, _: NetStatus) {}
+        }
+        let me = identity::Identity::load_or_create(state_dir).unwrap();
+        let server = tls::server_config(&me).unwrap();
+        let client = tls::client_config(&me).unwrap();
+        let endpoint = quinn::Endpoint::server(server, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        Arc::new(Self {
+            cfg: Config {
+                name: "test-recv".into(),
+                os: "test".into(),
+                state_dir: state_dir.to_string_lossy().into(),
+                inbox: inbox.to_string_lossy().into(),
+                auto_accept_trusted,
+                port: 0,
+                discovery: false,
+                everyone_minutes: 0,
+                local_only: true,
+            },
+            me,
+            listener: Arc::new(NoopListener),
+            endpoint,
+            client,
+            trust: Mutex::new(trust::TrustStore::load(state_dir)),
+            vis: AtomicU8::new(Visibility::Everyone as u8),
+            vis_epoch: AtomicU64::new(0),
+            peers: Mutex::new(HashMap::new()),
+            offers: Mutex::new(HashMap::new()),
+            pairings: Mutex::new(HashMap::new()),
+            recv_sem: Arc::new(tokio::sync::Semaphore::new(MAX_RECV_SESSIONS)),
+            pair_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            pair_cooldowns: Mutex::new(HashMap::new()),
+            auto_accept_ledger: Mutex::new(AutoAcceptLedger::with_cap(AUTO_ACCEPT_24H_CAP)),
+            dest_locks: Mutex::new(HashMap::new()),
+            asking: Mutex::new(HashSet::new()),
+            link: Mutex::new((LinkKind::Unknown, 0)),
+            known: Mutex::new(HashMap::new()),
+            measuring: Mutex::new(HashSet::new()),
+            speed_tests: Mutex::new(SpeedTests::default()),
+            conns: Mutex::new(HashMap::new()),
+            cancelled: Mutex::new(HashSet::new()),
+            next: AtomicU64::new(1),
+            discovery: Mutex::new(None),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -785,5 +961,46 @@ mod crossing_tests {
         // the connection b opened: both let it go
         assert!(!crossing_winner(b, a, true));
         assert!(!crossing_winner(a, b, false));
+    }
+
+    #[test]
+    fn auto_accept_ledger_caps_at_200gib_per_24h_and_resets() {
+        use super::{AUTO_ACCEPT_24H_CAP, AutoAcceptLedger};
+        use std::time::{Duration, Instant};
+
+        let mut ledger = AutoAcceptLedger::with_cap(AUTO_ACCEPT_24H_CAP);
+        let t0 = Instant::now();
+        let half = AUTO_ACCEPT_24H_CAP / 2;
+        assert!(ledger.try_consume("peer-a", half, t0));
+        assert!(ledger.try_consume("peer-a", half, t0 + Duration::from_secs(60)));
+        // Exceeds 200 GiB within 24h -> must fall back to asking
+        assert!(!ledger.try_consume("peer-a", 1, t0 + Duration::from_secs(120)));
+        // Another peer has its own quota
+        assert!(ledger.try_consume("peer-b", half, t0 + Duration::from_secs(120)));
+        // After 24h window expires, peer-a can auto-accept again
+        assert!(ledger.try_consume("peer-a", half, t0 + Duration::from_secs(24 * 3600 + 1)));
+    }
+
+    #[test]
+    fn pairing_ip_cooldown_expires_and_evicts_over_cap() {
+        use super::{check_and_prune_cooldowns, insert_cooldown};
+        use std::collections::HashMap;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::{Duration, Instant};
+
+        let mut map = HashMap::new();
+        let t0 = Instant::now();
+        let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let ip3 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        insert_cooldown(&mut map, ip1, t0, Duration::from_secs(45), 2);
+        assert!(check_and_prune_cooldowns(&mut map, ip1, t0 + Duration::from_secs(10)));
+        assert!(!check_and_prune_cooldowns(&mut map, ip1, t0 + Duration::from_secs(46)));
+
+        insert_cooldown(&mut map, ip1, t0, Duration::from_secs(30), 2);
+        insert_cooldown(&mut map, ip2, t0 + Duration::from_secs(5), Duration::from_secs(30), 2);
+        insert_cooldown(&mut map, ip3, t0 + Duration::from_secs(10), Duration::from_secs(30), 2);
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key(&ip1));
     }
 }
