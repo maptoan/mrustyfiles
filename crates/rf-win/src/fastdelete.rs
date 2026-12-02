@@ -105,17 +105,31 @@ pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, threads: u
 /// destination, then `dirs` (parents before children in the list) deepest first, and only when
 /// empty. Something added to the source meanwhile is never touched; its folder then stays.
 /// No shell fallback. `true` when everything listed is gone.
-pub fn remove_verified(files: &[PathBuf], dirs: &[PathBuf]) -> bool {
+pub fn remove_verified(files: &[(PathBuf, u64, std::time::SystemTime)], dirs: &[PathBuf]) -> bool {
     let next = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
-    let threads = threads_for(dirs.first().map(std::slice::from_ref).unwrap_or(files)).min(files.len().max(1));
+    let first: Vec<PathBuf> = dirs.first().or_else(|| files.first().map(|(f, _, _)| f)).cloned().into_iter().collect();
+    let threads = threads_for(&first).min(files.len().max(1));
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Err(e) = remove_file(f) {
-                        log::info!("move: source {} kept ({e})", f.display());
-                        failed.fetch_add(1, Ordering::Relaxed);
+                while let Some((f, expected_size, expected_mtime)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    // Re-stat right before deleting: size and exact mtime must match what verify recorded (no 2s slack).
+                    match std::fs::symlink_metadata(f) {
+                        Ok(m) if !is_reparse(&m) && m.len() == *expected_size && m.modified().ok() == Some(*expected_mtime) => {
+                            if let Err(e) = remove_file(f) {
+                                log::info!("move: source {} kept ({e})", f.display());
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Ok(_) => {
+                            log::warn!("move: source {} changed after verify, kept", f.display());
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            log::info!("move: source {} kept ({e})", f.display());
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             });
@@ -298,6 +312,38 @@ mod tests {
         assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
         assert!(delete_permanent(&[junc.join("secret.txt")], tracker(), 2).is_err());
         assert_eq!(std::fs::read(&target_file).unwrap(), b"untouched");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_verified_keeps_source_on_size_or_mtime_change() {
+        let base = std::env::temp_dir().join(format!("rf-fastdel-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let kept_content = base.join("changed_content.txt");
+        let kept_mtime = base.join("changed_mtime.txt");
+        let gone = base.join("unchanged.txt");
+        std::fs::write(&kept_content, b"v1").unwrap();
+        std::fs::write(&kept_mtime, b"same").unwrap();
+        std::fs::write(&gone, b"ok").unwrap();
+
+        let snap = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (p.to_path_buf(), m.len(), m.modified().unwrap())
+        };
+        let v_content = snap(&kept_content);
+        let v_mtime = snap(&kept_mtime);
+        let v_gone = snap(&gone);
+
+        // Mutate content/size and mtime (<2s) after verify snapshot.
+        std::fs::write(&kept_content, b"v2-longer").unwrap();
+        let bumped = v_mtime.2 + std::time::Duration::from_millis(500);
+        std::fs::File::options().write(true).open(&kept_mtime).unwrap().set_modified(bumped).unwrap();
+
+        assert!(!remove_verified(&[v_content, v_mtime, v_gone], &[]));
+        assert!(kept_content.exists(), "content-changed source must be kept");
+        assert!(kept_mtime.exists(), "mtime-changed source (<2s) must be kept");
+        assert!(!gone.exists(), "unchanged verified source must be removed");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -52,6 +52,9 @@ const BIG: u64 = 8 << 20;
 const RESTARTABLE_MIN: u64 = 2 << 30;
 /// A rename counts like this many bytes of progress.
 const RENAME_WEIGHT: u64 = 64 << 10;
+/// Cap on source handles kept open until after verification, so very large jobs do not
+/// exhaust the process handle table (re-stat before delete remains the primary guard).
+const MAX_HELD_SOURCES: usize = 512;
 
 /// How copies are checked after writing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -412,6 +415,7 @@ struct Run<'a> {
     /// Speed limit clock: (since, bytes counted since then).
     clock: Mutex<(Instant, u64)>,
     last_report: Mutex<Instant>,
+    held: Mutex<Vec<std::fs::File>>,
 }
 
 impl Run<'_> {
@@ -504,8 +508,8 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
     {
         return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED));
     }
-    // (let go when this returns: a move deletes the source after it)
-    let _held = hold_source(src);
+    // Held during copy and (up to MAX_HELD_SOURCES) until after verify as a secondary guard.
+    let held = hold_source(src);
     let (s, d) = (long_path(src), long_path(dst));
     // Buffered, like Explorer: unbuffered writes of big files measured twice as slow
     // (1 GB: 755 ms against Windows' 348 ms; buffered 285 against 265).
@@ -524,6 +528,14 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
     let r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some(&params)) };
     // whatever the callback didn't count (an empty file reports no chunk)
     run.add(size.max(1).saturating_sub(ctx.sent.get()), None);
+    if r.is_ok() {
+        if let Some(f) = held {
+            let mut list = run.held.lock().unwrap();
+            if list.len() < MAX_HELD_SOURCES {
+                list.push(f);
+            }
+        }
+    }
     r
 }
 
@@ -650,6 +662,7 @@ pub struct Outcome {
     copied: Vec<(PathBuf, PathBuf)>,
     src_dirs: Vec<PathBuf>,
     cancelled: bool,
+    held: Vec<std::fs::File>,
 }
 
 /// Plans, asks about conflicts, journals the plan and runs a transfer with our engine (`rename`
@@ -696,6 +709,7 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
         cancel: AtomicI32::new(0),
         clock: Mutex::new((Instant::now(), 0)),
         last_report: Mutex::new(Instant::now() - Duration::from_secs(1)),
+        held: Mutex::new(Vec::new()),
     };
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
@@ -751,7 +765,7 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
         .collect();
     let mut copied = already;
     copied.extend(done.into_inner().unwrap().into_iter().filter(|&i| jobs[i].op == Op::Copy).map(|i| (jobs[i].src.clone(), jobs[i].dst.clone())));
-    Outcome { undo: p.undo, failed, whole: p.whole, copied, src_dirs: p.src_dirs, cancelled }
+    Outcome { undo: p.undo, failed, whole: p.whole, copied, src_dirs: p.src_dirs, cancelled, held: run.held.into_inner().unwrap() }
 }
 
 /// Copies `sources` into `dest_dir` in parallel (conflicts as `tracker.ask` says; without it
@@ -839,14 +853,16 @@ fn finish(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tr
         (Verify::Off, Transfer::Move) => Verify::Quick,
         (m, _) => m,
     };
-    let bad = check(&out.copied, mode, tracker);
+    let (bad, verified) = check(&out.copied, mode, tracker);
+    // Drop held source handles after verification so remove_verified can delete verified sources.
+    drop(out.held);
     if tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
     if kind == Transfer::Move {
         // only sources whose copy checked out go; skipped and failed ones stay
         let bad_set: HashSet<&PathBuf> = bad.iter().collect();
-        let files: Vec<PathBuf> = out.copied.iter().filter(|(s, _)| !bad_set.contains(s)).map(|(s, _)| s.clone()).collect();
+        let files: Vec<(PathBuf, u64, SystemTime)> = verified.into_iter().filter(|(s, _, _)| !bad_set.contains(s)).collect();
         // folders emptied by the move: merged ones, and whole ones copied across volumes
         let mut dirs: Vec<PathBuf> = out.src_dirs.clone();
         for (s, _) in &out.undo {
@@ -1151,15 +1167,16 @@ fn walk_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Sources whose copy doesn't match.
-fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<PathBuf> {
+fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> (Vec<PathBuf>, Vec<(PathBuf, u64, SystemTime)>) {
     if mode == Verify::Off || pairs.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     if mode == Verify::Full {
         (tracker.on_progress)(1000, 0, Some(VERIFYING.to_string()));
     }
     let next = AtomicUsize::new(0);
     let bad = Mutex::new(Vec::new());
+    let verified = Mutex::new(Vec::new());
     // (reading both copies back: as many at once as the copy itself took, a spinning disk one)
     let threads = pairs.first().map_or(2, |(a, b)| threads_for(std::slice::from_ref(a), b)).min(8);
     std::thread::scope(|s| {
@@ -1171,11 +1188,15 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((a, b)) = pairs.get(i) else { return };
-                    let same = match mode {
-                        Verify::Quick => same_meta(a, b),
-                        _ => same_meta(a, b) && same_bytes(a, b).unwrap_or(false),
+                    let meta = same_meta_src(a, b);
+                    let same = match (meta, mode) {
+                        (Some(_), Verify::Quick) => true,
+                        (Some(_), _) => same_bytes(a, b).unwrap_or(false),
+                        (None, _) => false,
                     };
-                    if !same {
+                    if let (true, Some((size, mtime))) = (same, meta) {
+                        verified.lock().unwrap().push((a.clone(), size, mtime));
+                    } else {
                         log::warn!("fastcopy: {} does not match {}", b.display(), a.display());
                         bad.lock().unwrap().push(a.clone());
                     }
@@ -1186,19 +1207,26 @@ fn check(pairs: &[(PathBuf, PathBuf)], mode: Verify, tracker: &Tracker) -> Vec<P
             });
         }
     });
-    bad.into_inner().unwrap()
+    (bad.into_inner().unwrap(), verified.into_inner().unwrap())
+}
+
+/// Same size and modification time, returning the source exact (size, mtime) at check time.
+fn same_meta_src(a: &Path, b: &Path) -> Option<(u64, SystemTime)> {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return None };
+    if ma.len() != mb.len() {
+        return None;
+    }
+    match (ma.modified(), mb.modified()) {
+        (Ok(x), Ok(y)) if x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| d <= Duration::from_secs(2)) => {
+            Some((ma.len(), x))
+        }
+        _ => None,
+    }
 }
 
 /// Same size and modification time (CopyFile2 keeps it; 2 s of slack for FAT/exFAT sticks).
 fn same_meta(a: &Path, b: &Path) -> bool {
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
-    if ma.len() != mb.len() {
-        return false;
-    }
-    match (ma.modified(), mb.modified()) {
-        (Ok(x), Ok(y)) => x.duration_since(y).or_else(|_| y.duration_since(x)).is_ok_and(|d| d <= Duration::from_secs(2)),
-        _ => false,
-    }
+    same_meta_src(a, b).is_some()
 }
 
 /// Same bytes; the copy is read past the cache (what the disk holds, not what was just
@@ -1398,7 +1426,7 @@ mod tests {
         }
         // the "crash": a third of the files done (most recorded), one partial, one torn temp
         let tag = jr.path.file_stem().unwrap().to_string_lossy().into_owned();
-        let run = Run { tracker: &t, tag: tag.clone(), restartable: true, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), last_report: Mutex::new(Instant::now()) };
+        let run = Run { tracker: &t, tag: tag.clone(), restartable: true, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), last_report: Mutex::new(Instant::now()), held: Mutex::new(Vec::new()) };
         let n = p.jobs.len();
         for (i, j) in p.jobs.iter().enumerate().take(n / 3) {
             run_job(j, &run).unwrap();
@@ -1664,7 +1692,7 @@ mod tests {
         t.set_verify(Verify::Full);
         assert!(transfer(Transfer::Copy, &[src.clone()], &dst, Arc::new(t)).unwrap(), "a clean copy verifies");
         let pairs = vec![(src.join("a/b/büyük.bin"), dst.join("kaynak/a/b/büyük.bin"))];
-        assert!(check(&pairs, Verify::Full, &tracker()).is_empty());
+        assert!(check(&pairs, Verify::Full, &tracker()).0.is_empty());
         // flip one byte in the middle, keep size and time
         let f = dst.join("kaynak/a/b/büyük.bin");
         let time = std::fs::metadata(&f).unwrap().modified().unwrap();
@@ -1672,8 +1700,8 @@ mod tests {
         bytes[1_500_000] ^= 0xFF;
         std::fs::write(&f, &bytes).unwrap();
         std::fs::File::options().write(true).open(&f).unwrap().set_modified(time).unwrap();
-        assert!(check(&pairs, Verify::Quick, &tracker()).is_empty(), "size and time still match");
-        assert_eq!(check(&pairs, Verify::Full, &tracker()), vec![src.join("a/b/büyük.bin")]);
+        assert!(check(&pairs, Verify::Quick, &tracker()).0.is_empty(), "size and time still match");
+        assert_eq!(check(&pairs, Verify::Full, &tracker()).0, vec![src.join("a/b/büyük.bin")]);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1847,6 +1875,7 @@ mod tests {
             cancel: AtomicI32::new(0),
             clock: Mutex::new((Instant::now(), 0)),
             last_report: Mutex::new(Instant::now()),
+            held: Mutex::new(Vec::new()),
         };
         assert!(copy_file(&src, &junc.join("out.txt"), 5, &run, false).is_err());
         assert!(!outside.join("out.txt").exists());
