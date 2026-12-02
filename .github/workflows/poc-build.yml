@@ -1,0 +1,37 @@
+name: PoC build
+
+# Fork-only workflow (maptoan/mrustyfiles): builds the x64 portable binaries for the
+# Windows Sandbox PoC round and uploads them as an artifact. Also runs the test suite
+# so the run log shows whether the tests are green at the audited commit.
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace
+
+  build-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Release build (x64)
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-poc-x64
+          path: |
+            target/release/rustyfiles.exe
+            target/release/directlook.exe
+            target/release/rustyfiles-shellguard.exe
+            target/release/rustyfiles_dialog.dll
+            LICENSE
+          if-no-files-found: error
