@@ -555,25 +555,93 @@ fn start_open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>, max_bytes: u64)
     });
 }
 
+const DANGEROUS_EXTS: [&str; 17] = [
+    "exe", "com", "bat", "cmd", "ps1", "vbs", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "hta", "lnk", "cpl", "reg",
+];
+
+pub fn is_dangerous_executable_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| DANGEROUS_EXTS.iter().any(|d| d.eq_ignore_ascii_case(e)))
+}
+
+fn dangerous_executable_names(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|p| is_dangerous_executable_name(p))
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect()
+}
+
+fn confirm_dangerous_open(
+    cx: &mut gpui_kit::App,
+    paths: &[PathBuf],
+    proceed: impl Fn(&mut gpui_kit::App) + 'static,
+) {
+    let names = dangerous_executable_names(paths);
+    if !names.is_empty() {
+        if let Some(w) = cx.active_window() {
+            let list = names.join(", ");
+            let msg = format!(
+                "{}\n\n{list}",
+                crate::i18n::tx(
+                    "Bu dosya varsayılan uygulama ile açılacak ve çalıştırılabilir kod içerebilir. Devam etmek istiyor musunuz?",
+                    "This file will be opened with its default application and may run executable code. Continue?",
+                )
+            );
+            let shown = w
+                .update(cx, |_, window, cx| {
+                    crate::prompt::show(
+                        crate::i18n::tx("Çalıştırılabilir dosya uyarısı", "Executable file warning"),
+                        Some(msg.clone()),
+                        None,
+                        vec![
+                            crate::prompt::Button::new(
+                                crate::i18n::tx("Yine de aç", "Open anyway"),
+                                crate::prompt::Kind::Primary,
+                                move |_, _, cx| {
+                                    proceed(cx);
+                                    Ok(())
+                                },
+                            ),
+                            crate::prompt::Button::cancel(),
+                        ],
+                        window,
+                        cx,
+                    );
+                })
+                .is_ok();
+            if shown {
+                return;
+            }
+        }
+    }
+    proceed(cx);
+}
+
 /// Opens items inside archives: extracts just them (Status Center shows progress and errors),
 /// then opens each with its default app.
 pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
-    let probe = cx.background_spawn({
-        let paths = paths.clone();
-        async move { (temp_max_bytes(), estimated_selected_bytes(&paths)) }
-    });
-    cx.spawn(async move |cx| {
-        let (max_bytes, est) = probe.await;
-        cx.update(|cx| {
-            confirm_temp_space(cx, est, max_bytes, move |cx| {
-                start_open_items(cx, paths.clone(), max_bytes);
-            });
+    let paths_for_probe = paths.clone();
+    confirm_dangerous_open(cx, &paths, move |cx| {
+        let paths = paths_for_probe.clone();
+        let probe = cx.background_spawn({
+            let paths = paths.clone();
+            async move { (temp_max_bytes(), estimated_selected_bytes(&paths)) }
         });
-    })
-    .detach();
+        cx.spawn(async move |cx| {
+            let (max_bytes, est) = probe.await;
+            cx.update(|cx| {
+                confirm_temp_space(cx, est, max_bytes, move |cx| {
+                    start_open_items(cx, paths.clone(), max_bytes);
+                });
+            });
+        })
+        .detach();
+    });
 }
 
 fn start_copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>, max_bytes: u64) {
@@ -848,5 +916,14 @@ mod tests {
         assert!(keep.is_file(), "target file outside temp_root must stay intact");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dangerous_executable_extension_classification() {
+        assert!(is_dangerous_executable_name(Path::new("setup.EXE")));
+        assert!(is_dangerous_executable_name(Path::new("C:\\dir\\run.ps1")));
+        assert!(!is_dangerous_executable_name(Path::new("notes.txt")));
+        assert!(!is_dangerous_executable_name(Path::new("archive.tar.gz")));
+        assert!(!is_dangerous_executable_name(Path::new("README")));
     }
 }

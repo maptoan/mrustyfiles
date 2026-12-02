@@ -14655,5 +14655,23 @@
   "key": "en:The selected items may exceed the free space in the temp folder (after a 256 MiB margin). Extract anyway?",
   "tr": "Seçili öğeler geçici klasördeki boş alanı (256 MiB pay hariç) aşabilir. Yine de çıkarılsın mı?",
   "en": "The selected items may exceed the free space in the temp folder (after a 256 MiB margin). Extract anyway?"
+ },
+ {
+  "id": "82ff49e7",
+  "key": "en:This file will be opened with its default application and may run executable code. Continue?",
+  "tr": "Bu dosya varsayılan uygulama ile açılacak ve çalıştırılabilir kod içerebilir. Devam etmek istiyor musunuz?",
+  "en": "This file will be opened with its default application and may run executable code. Continue?"
+ },
+ {
+  "id": "b2cdf9d6",
+  "key": "en:Executable file warning",
+  "tr": "Çalıştırılabilir dosya uyarısı",
+  "en": "Executable file warning"
+ },
+ {
+  "id": "fdd00759",
+  "key": "en:Open anyway",
+  "tr": "Yine de aç",
+  "en": "Open anyway"
  }
 ]
