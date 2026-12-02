@@ -167,23 +167,89 @@ fn any_important(releases: &[(String, String)], current: &str, target: &str) -> 
 
 /// Reads the latest releases' notes from GitHub and remembers whether the update to `target` is an important one. One request, only
 /// when an update was downloaded; on any failure the update is an ordinary one. Blocking.
-fn learn_importance(target: &str) {
+/// Fetches recent non-draft releases from the configured GitHub repository: (tag_name, body, prerelease).
+fn fetch_github_releases() -> Result<Vec<(String, String, bool)>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
     let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15";
-    let releases: Vec<(String, String)> = agent
+    let mut resp = agent
         .get(api)
         .header("User-Agent", format!("rustyfiles/{}", version()))
         .header("Accept", "application/vnd.github+json")
         .call()
-        .ok()
-        .filter(|r| r.status() == 200)
-        .and_then(|mut r| r.body_mut().read_to_string().ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+        .map_err(|e| e.to_string())?;
+    if resp.status() != 200 {
+        return Err(format!("GitHub API HTTP {}", resp.status()));
+    }
+    let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let arr = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|e| e.to_string())?
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "GitHub API returned non-array".to_string())?;
+    Ok(arr
         .into_iter()
         .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-        .filter_map(|r| Some((r["tag_name"].as_str()?.to_string(), r["body"].as_str().unwrap_or("").to_string())))
+        .filter_map(|r| {
+            Some((
+                r["tag_name"].as_str()?.to_string(),
+                r["body"].as_str().unwrap_or("").to_string(),
+                r["prerelease"].as_bool().unwrap_or(false),
+            ))
+        })
+        .collect())
+}
+
+/// Decision for a manual update check. Pure. // FORK-ONLY
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManualCheckAction {
+    UpToDate,
+    OpenReleasesPage(String),
+    VelopackFlow,
+}
+
+/// Decides what a manual update check should do based on signing channel status, latest release, and current version. Pure. // FORK-ONLY
+pub fn decide_manual_check(signing_enabled: bool, latest_version: Option<&str>, current_version: &str) -> ManualCheckAction {
+    if signing_enabled {
+        return ManualCheckAction::VelopackFlow;
+    }
+    let Some(latest) = latest_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ManualCheckAction::UpToDate;
+    };
+    let latest_clean = latest.trim_start_matches("v");
+    match (version_parts(latest_clean), version_parts(current_version)) {
+        (Some(new), Some(cur)) if new > cur => ManualCheckAction::OpenReleasesPage(latest_clean.to_string()),
+        _ => ManualCheckAction::UpToDate,
+    }
+}
+
+/// Checks GitHub Releases of the fork without touching Velopack download or apply. // FORK-ONLY
+fn check_fork_releases() {
+    set(State::Checking);
+    let releases = match fetch_github_releases() {
+        Ok(r) => r,
+        Err(e) => {
+            set(State::Failed(e));
+            return;
+        }
+    };
+    let include_betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), &version());
+    let newest = releases
+        .into_iter()
+        .filter(|(_, _, pre)| include_betas || !*pre)
+        .filter_map(|(tag, _, _)| version_parts(&tag).map(|parts| (parts, tag)))
+        .max_by_key(|(parts, _)| *parts)
+        .map(|(_, tag)| tag);
+    match decide_manual_check(false, newest.as_deref(), &version()) {
+        ManualCheckAction::OpenReleasesPage(v) => set(State::Available(v)),
+        ManualCheckAction::UpToDate | ManualCheckAction::VelopackFlow => set(State::UpToDate),
+    }
+}
+
+fn learn_importance(target: &str) {
+    let releases: Vec<(String, String)> = fetch_github_releases()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(tag, body, _)| (tag, body))
         .collect();
     let important = any_important(&releases, &version(), target);
     if important {
@@ -476,6 +542,10 @@ pub fn check(download: bool) {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_check(download);
     }
+    if !signing_channel_enabled() {
+        check_fork_releases();
+        return;
+    }
     let Some(um) = manager() else {
         set(State::NotInstalled);
         return;
@@ -518,6 +588,10 @@ pub fn check(download: bool) {
 pub fn download_available() {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_download();
+    }
+    if !signing_channel_enabled() {
+        check_fork_releases();
+        return;
     }
     let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
     match (kept, manager()) {
@@ -598,6 +672,9 @@ pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
 
 /// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced).
 pub fn restart_to_update() {
+    if !signing_channel_enabled() {
+        return;
+    }
     let Some(um) = manager() else { return };
     let pending = PENDING.lock().unwrap().clone();
     rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
@@ -893,5 +970,37 @@ mod important_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod manual_check_tests {
+    use super::{ManualCheckAction, decide_manual_check};
+
+    #[test]
+    fn manual_check_with_signing_enabled_uses_velopack() {
+        assert_eq!(decide_manual_check(true, Some("v2.0.0"), "1.0.0"), ManualCheckAction::VelopackFlow);
+        assert_eq!(decide_manual_check(true, None, "1.0.0"), ManualCheckAction::VelopackFlow);
+    }
+
+    #[test]
+    fn manual_check_unsigned_opens_releases_page_when_newer() {
+        assert_eq!(
+            decide_manual_check(false, Some("v1.0.8"), "1.0.7"),
+            ManualCheckAction::OpenReleasesPage("1.0.8".to_string())
+        );
+        assert_eq!(
+            decide_manual_check(false, Some("1.1.0"), "1.0.7"),
+            ManualCheckAction::OpenReleasesPage("1.1.0".to_string())
+        );
+    }
+
+    #[test]
+    fn manual_check_unsigned_is_up_to_date_when_same_older_or_missing() {
+        assert_eq!(decide_manual_check(false, Some("v1.0.7"), "1.0.7"), ManualCheckAction::UpToDate);
+        assert_eq!(decide_manual_check(false, Some("1.0.6"), "1.0.7"), ManualCheckAction::UpToDate);
+        assert_eq!(decide_manual_check(false, None, "1.0.7"), ManualCheckAction::UpToDate);
+        assert_eq!(decide_manual_check(false, Some(""), "1.0.7"), ManualCheckAction::UpToDate);
+        assert_eq!(decide_manual_check(false, Some("invalid"), "1.0.7"), ManualCheckAction::UpToDate);
     }
 }
