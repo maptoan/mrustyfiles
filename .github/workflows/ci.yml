@@ -17,9 +17,9 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
       - name: Release build
-        run: cargo build --release -p rf-app -p rf-dialog
+        run: cargo build --release --locked -p rf-app -p rf-dialog
 
   build-arm64:
     # Windows on ARM: cross-compiled on the x64 runner, so it is built but not tested (the tests above cover the shared code).
