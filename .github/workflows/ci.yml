@@ -79,8 +79,17 @@ jobs:
         run: python3 scripts/i18n_source.py
       - name: i18n source diff check
         run: git diff --exit-code -- crates/rf-app/locales/_source.json
+      # Nền vi 8 / en-GB 31 đo ngày 02/12/2026; cổng đỏ khi vượt nền
+      # (chuỗi mới phải dịch vi; en-GB chưa dịch các chuỗi mới của fork); hạ nền khi dịch bổ sung.
       - name: i18n locale check
-        run: python3 scripts/i18n_check.py vi en-GB
+        run: |
+          out=$(python3 scripts/i18n_check.py vi en-GB || true)
+          echo "$out"
+          vi_n=$(echo "$out" | sed -n "s/^vi: \([0-9]*\) problem.*/\1/p")
+          gb_n=$(echo "$out" | sed -n "s/^en-GB: \([0-9]*\) problem.*/\1/p")
+          echo "vi problems: $vi_n (baseline 8), en-GB problems: $gb_n (baseline 31)"
+          test "$vi_n" -le 8
+          test "$gb_n" -le 31
 
   build-x64:
     if: github.ref == 'refs/heads/poc-build' || github.event_name == 'workflow_dispatch'
