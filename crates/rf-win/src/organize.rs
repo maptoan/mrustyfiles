@@ -1391,19 +1391,22 @@ mod tests {
     fn copy_then_remove_preserves_zone_and_mtime() {
         let d = Dir::new("xcopy_motw");
         let a = d.write("z.txt", "motw-payload");
-        let fixed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000);
-        std::fs::OpenOptions::new().write(true).open(&a).unwrap().set_modified(fixed).unwrap();
         let zone = b"[ZoneTransfer]\r\nZoneId=3\r\n";
         crate::fileinfo::write_zone_identifier(&a, zone).unwrap();
+        let fixed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000);
+        std::fs::OpenOptions::new().write(true).open(&a).unwrap().set_modified(fixed).unwrap();
 
         let target = d.p(r"hedef\z.txt");
         std::fs::create_dir_all(d.p("hedef")).unwrap();
+        let src_mtime = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let src_diff = src_mtime.duration_since(fixed).or_else(|_| fixed.duration_since(src_mtime)).unwrap();
+        assert!(src_diff <= std::time::Duration::from_secs(2));
         copy_then_remove(&a, &target).unwrap();
 
         assert!(!a.exists());
         assert_eq!(crate::fileinfo::read_zone_identifier(&target).as_deref(), Some(zone.as_slice()));
         let got_mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
-        let diff = got_mtime.duration_since(fixed).or_else(|_| fixed.duration_since(got_mtime)).unwrap();
+        let diff = got_mtime.duration_since(src_mtime).or_else(|_| src_mtime.duration_since(got_mtime)).unwrap();
         assert!(diff <= std::time::Duration::from_secs(2));
     }
 
