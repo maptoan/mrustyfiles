@@ -37,7 +37,7 @@ pub struct FtpUrl {
     pub port: u16,
     pub user: Option<String>,
     pub pass: Option<String>,
-    /// Always starts with \x27/\x27, no trailing \x27/\x27 except for the root.
+    /// Always starts with '/', no trailing '/' except for the root.
     pub path: String,
 }
 
@@ -48,24 +48,24 @@ pub fn is_ftp(p: &Path) -> bool {
 
 impl FtpUrl {
     pub fn parse(s: &str) -> Option<FtpUrl> {
-        let s = s.replace(\x27\\\x27, "/");
+        let s = s.replace('\\', "/");
         let rest = s.get(..6).filter(|p| p.eq_ignore_ascii_case("ftp://")).map(|_| &s[6..])?;
-        let (authority, path) = match rest.find(\x27/\x27) {
+        let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
         };
-        let (cred, hostport) = match authority.rfind(\x27@\x27) {
+        let (cred, hostport) = match authority.rfind('@') {
             Some(i) => (Some(&authority[..i]), &authority[i + 1..]),
             None => (None, authority),
         };
         let (user, pass) = match cred {
-            Some(c) => match c.split_once(\x27:\x27) {
+            Some(c) => match c.split_once(':') {
                 Some((u, p)) => (Some(u.to_string()), Some(p.to_string())),
                 None => (Some(c.to_string()), None),
             },
             None => (None, None),
         };
-        let (host, port) = match hostport.rsplit_once(\x27:\x27) {
+        let (host, port) = match hostport.rsplit_once(':') {
             Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => (h, p.parse().ok()?),
             _ => (hostport, INTERNET_DEFAULT_FTP_PORT),
         };
@@ -73,7 +73,7 @@ impl FtpUrl {
             return None;
         }
         let mut path = path.replace("//", "/");
-        while path.len() > 1 && path.ends_with(\x27/\x27) {
+        while path.len() > 1 && path.ends_with('/') {
             path.pop();
         }
         Some(FtpUrl { host: host.to_string(), port, user, pass, path })
@@ -91,7 +91,7 @@ impl Drop for Handle {
     }
 }
 
-/// WinINet codes live in wininet.dll\x27s message table, which `io::Error` cannot format.
+/// WinINet codes live in wininet.dll's message table, which `io::Error` cannot format.
 fn wininet_message(code: i32) -> Option<&'static str> {
     Some(match code {
         12002 => "zaman aşımı",
@@ -158,7 +158,7 @@ fn join(dir: &str, name: &str) -> String {
 
 /// The address of `name` inside the directory at `dir_url`, with slashes whatever `dir_url` had (`Path::join` adds backslashes).
 pub fn child_url(dir_url: &str, name: &str) -> String {
-    format!("{}/{name}", dir_url.replace(\x27\\\x27, "/").trim_end_matches(\x27/\x27))
+    format!("{}/{name}", dir_url.replace('\\', "/").trim_end_matches('/'))
 }
 
 fn failed(what: &str, e: windows::core::Error) -> std::io::Error {
@@ -204,11 +204,11 @@ fn unique_remote_name(taken: &[Entry], raw: &str) -> String {
         .unwrap()
 }
 
-/// Deletes `url`: a file, or a directory with all it holds (the server\x27s own delete; Windows\x27 FTP folder cannot be asked: its delete
-/// through the shell\x27s engine answers "No such interface supported", issue 223).
+/// Deletes `url`: a file, or a directory with all it holds (the server's own delete; Windows' FTP folder cannot be asked: its delete
+/// through the shell's engine answers "No such interface supported", issue 223).
 ///
-/// Only what the listing said is a directory is emptied: a server that answers a file\x27s listing with its folder\x27s must not have the
-/// file\x27s neighbours deleted.
+/// Only what the listing said is a directory is emptied: a server that answers a file's listing with its folder's must not have the
+/// file's neighbours deleted.
 pub fn delete(url: &str, is_dir: bool) -> std::io::Result<()> {
     let u = parsed(url)?;
     let (_s, conn) = connect(&u)?;
@@ -236,7 +236,7 @@ fn delete_on(conn: &Handle, path: &str, is_dir: bool, depth: u32) -> std::io::Re
 pub fn rename(url: &str, new_name: &str) -> std::io::Result<()> {
     let u = parsed(url)?;
     let (_s, conn) = connect(&u)?;
-    let parent = u.path.rsplit_once(\x27/\x27).map_or("/", |(p, _)| if p.is_empty() { "/" } else { p }).to_string();
+    let parent = u.path.rsplit_once('/').map_or("/", |(p, _)| if p.is_empty() { "/" } else { p }).to_string();
     let (from, to) = (wide(&u.path), wide(join(&parent, new_name)));
     unsafe { FtpRenameFileW(conn.0, PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr())) }.map_err(|e| failed("FTP yeniden adlandırma", e))
 }
@@ -252,7 +252,7 @@ pub fn make_dir(dir_url: &str, name: &str) -> std::io::Result<()> {
 /// Downloads `url` into the local folder `dest_dir` under its own name: a file, or a directory with all it holds. Returns what was made.
 pub fn download_into(url: &str, is_dir: bool, dest_dir: &Path) -> std::io::Result<PathBuf> {
     let u = parsed(url)?;
-    let raw_name = u.path.rsplit(\x27/\x27).next().filter(|n| !n.is_empty()).unwrap_or("ftp");
+    let raw_name = u.path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("ftp");
     let name = safe_ftp_component(raw_name)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "geçersiz FTP dosya adı"))?;
     let canonical_dest = std::fs::canonicalize(dest_dir)?;
