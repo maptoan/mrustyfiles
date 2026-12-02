@@ -576,7 +576,7 @@ async fn receive_with_idle_timeout(
             drop(tx);
             let hash = writer.await??;
             anyhow::Ok((index, hash))
-        }));
+        });
     }
     let mut got_hashes = std::collections::HashMap::new();
     while let Some(res) = join_set.join_next().await {
