@@ -14541,5 +14541,17 @@
   "key": "Pencereler ve düz menüler opak olur, yazılar Windows'un ClearType yumuşatmasıyla çizilir. Yeniden açılan pencerelerde geçerli olur.",
   "tr": "Pencereler ve düz menüler opak olur, yazılar Windows'un ClearType yumuşatmasıyla çizilir. Yeniden açılan pencerelerde geçerli olur.",
   "en": "Windows and solid menus become opaque, and their text is drawn with Windows' ClearType smoothing. Applies to windows opened after the change."
+ },
+ {
+  "id": "3f3722c7",
+  "key": "en:FTP password warning",
+  "tr": "FTP parolası uyarısı",
+  "en": "FTP password warning"
+ },
+ {
+  "id": "efabd72c",
+  "key": "en:FTP sends credentials in cleartext. Avoid entering a password in the URL.",
+  "tr": "FTP bağlantısı kimlik bilgilerini düz metin olarak gönderir. Parolayı adres çubuğuna yazmaktan kaçının.",
+  "en": "FTP sends credentials in cleartext. Avoid entering a password in the URL."
  }
 ]

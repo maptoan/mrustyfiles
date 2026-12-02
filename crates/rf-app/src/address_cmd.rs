@@ -77,8 +77,12 @@ impl Workspace {
         );
         if !command_possible {
             // the way it always was: go to the place
+            let warn = ftp_has_password(&loc);
             self.navigate(loc, window, cx);
             self.focus_active(window, cx);
+            if warn {
+                warn_ftp_cleartext_password(window, cx);
+            }
             cx.notify();
             return;
         }
@@ -316,4 +320,26 @@ mod tests {
         assert!(matches!(super::resolve_and_run(r"Z:\no\such\dir", std::path::Path::new(r"Z:\no\such\dir"), None), super::Outcome::Neither));
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+fn ftp_has_password(loc: &Location) -> bool {
+    match loc {
+        Location::Path(p) if rf_win::ftp::is_ftp(p) => {
+            rf_win::ftp::FtpUrl::parse(&p.to_string_lossy()).is_some_and(|u| u.pass.is_some())
+        }
+        _ => false,
+    }
+}
+
+fn warn_ftp_cleartext_password(window: &mut Window, cx: &mut App) {
+    crate::prompt::notice(
+        crate::i18n::tx("FTP parolası uyarısı", "FTP password warning"),
+        crate::i18n::tx(
+            "FTP bağlantısı kimlik bilgilerini düz metin olarak gönderir. Parolayı adres çubuğuna yazmaktan kaçının.",
+            "FTP sends credentials in cleartext. Avoid entering a password in the URL.",
+        )
+        .to_string(),
+        window,
+        cx,
+    );
 }

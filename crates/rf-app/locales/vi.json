@@ -2397,5 +2397,7 @@
  "5a520a49": "Chuyển thẻ bằng Ctrl+1–9",
  "67c42259": "Ctrl+1–8 chuyển đến thẻ tương ứng; Ctrl+9 chuyển đến thẻ cuối cùng hoặc thẻ thứ 9.",
  "6c618e39": "Ctrl+9 chuyển đến thẻ cuối cùng",
- "b1ad206c": "Khi tắt, Ctrl+9 chuyển đến thẻ thứ 9."
+ "b1ad206c": "Khi tắt, Ctrl+9 chuyển đến thẻ thứ 9.",
+ "3f3722c7": "Cảnh báo mật khẩu FTP",
+ "efabd72c": "FTP truyền thông tin đăng nhập dưới dạng văn bản rõ. Tránh nhập mật khẩu trực tiếp vào URL."
 }
