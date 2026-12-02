@@ -448,7 +448,7 @@ pub fn set_trusted_repos(entries: &[(String, String)]) {
     let map = guard.get_or_insert_with(HashMap::new);
     map.clear();
     for (root, hash) in entries {
-        map.insert(root.to_ascii_lowercase(), hash.clone());
+        map.insert(canonical_key(Path::new(root)), hash.clone());
     }
 }
 
@@ -619,7 +619,11 @@ fn git_cmd(root: &Path) -> Result<Command> {
 fn git_cmd_active(root: &Path) -> Result<Command> {
     let insp = inspect_repo_programs(root)?;
     if !insp.is_clean() && !is_repo_trusted(&insp.canonical_root, &insp.inspect_hash) {
-        bail!("Bu depodaki programlar/kancalar henüz güvenilir olarak onaylanmadı");
+        bail!(
+            "Bu depodaki programlar/kancalar henüz güvenilir olarak onaylanmadı (hash={}, findings={})",
+            insp.inspect_hash,
+            insp.findings.len()
+        );
     }
     let mut c = git_program::command();
     c.args(["-c", "log.showSignature=false", "-c", "protocol.ext.allow=never", "--no-optional-locks"])
@@ -2239,7 +2243,12 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert!(!insp.is_clean());
         trust_repo(&insp.canonical_root, &insp.inspect_hash);
         if let Err(e) = commit_all(&dir, "trusted commit") {
-            panic!("trusted commit failed: {e:?}");
+            panic!(
+                "trusted commit failed (test_hash={}, test_findings={}, canon={}): {e:?}",
+                insp.inspect_hash,
+                insp.findings.len(),
+                insp.canonical_root.display()
+            );
         }
         assert!(lfs_marker.exists(), "lfs filter should run in trusted active commit");
 
