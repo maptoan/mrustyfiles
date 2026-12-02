@@ -368,17 +368,41 @@ fn rewrite_zip(
 ) -> Result<u64> {
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context("Zip dosyası okunamadı")?;
     let mut encrypted = false;
+    let mut first_encrypted: Option<usize> = None;
     let mut keep_bytes = 0u64;
     for i in 0..za.len() {
         let f = za.by_index_raw(i).context("Zip girdisi okunamadı")?;
-        encrypted |= f.encrypted();
+        if f.encrypted() {
+            encrypted = true;
+            if first_encrypted.is_none() {
+                first_encrypted = Some(i);
+            }
+        }
         let name = names::entry_name(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?).into_owned();
         if !removed(&name) {
             keep_bytes += f.compressed_size();
         }
     }
     ctx.total += keep_bytes;
-    let pw = if encrypted { opts.pw() } else { None };
+    let pw = if encrypted && !items.is_empty() {
+        let Some(pw) = opts.pw() else {
+            return Err(PasswordError::Required.into());
+        };
+        if let Some(idx) = first_encrypted {
+            let mut f = match za.by_index_decrypt(idx, pw.as_bytes()) {
+                Ok(f) => f,
+                Err(zip::result::ZipError::InvalidPassword) => return Err(PasswordError::Wrong.into()),
+                Err(e) => return Err(e).context("Zip girdisi okunamadı"),
+            };
+            let mut buf = [0u8; 4096];
+            if f.read(&mut buf).is_err() {
+                return Err(PasswordError::Wrong.into());
+            }
+        }
+        Some(pw)
+    } else {
+        None
+    };
     let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, File::create(part)?));
     let mut n_removed = 0u64;
     for i in 0..za.len() {
@@ -408,6 +432,7 @@ fn rewrite_zip(
 /// Reader that forwards to the 7z entry stream while reporting progress / honouring cancel.
 struct Pump<'a, 'b> {
     r: &'a mut dyn Read,
+    read_failed: &'a mut bool,
     ctx: &'a mut CompressCtx<'b>,
 }
 
@@ -417,7 +442,13 @@ impl Read for Pump<'_, '_> {
             self.ctx.was_cancelled = true;
             return Err(io::Error::other("iptal"));
         }
-        let n = self.r.read(buf)?;
+        let n = match self.r.read(buf) {
+            Ok(n) => n,
+            Err(e) => {
+                *self.read_failed = true;
+                return Err(e);
+            }
+        };
         self.ctx.done += n as u64;
         self.ctx.emit(false);
         Ok(n)
@@ -458,6 +489,7 @@ fn rewrite_7z(
 
     let mut n_removed = 0u64;
     let mut failure: Option<anyhow::Error> = None;
+    let mut read_failed = false;
     let res = reader.for_each_entries(|e, r| {
         if e.is_anti_item {
             return Ok(true);
@@ -478,18 +510,18 @@ fn rewrite_7z(
         let pushed = if e.is_directory {
             sw.push_archive_entry::<&[u8]>(entry, None).map(|_| ())
         } else {
-            sw.push_archive_entry(entry, Some(Pump { r, ctx: &mut *ctx })).map(|_| ())
+            sw.push_archive_entry(entry, Some(Pump { r, read_failed: &mut read_failed, ctx: &mut *ctx })).map(|_| ())
         };
         match pushed {
             Ok(()) => Ok(true),
             Err(err) => {
-                failure = Some(anyhow::Error::new(err).context(format!("7z'ye yazılamadı: {}", e.name)));
+                failure = Some(anyhow::Error::new(err).context(format!("7z dosyasına yazılamadı: {}", e.name)));
                 Ok(false)
             }
         }
     });
     if let Some(e) = failure {
-        return Err(e);
+        return Err(if encrypted && read_failed { PasswordError::Wrong.into() } else { e });
     }
     res.map_err(|e| super::map_7z_pw(e, opts))?;
     for item in items {
@@ -751,6 +783,33 @@ mod tests {
         assert!(e.downcast_ref::<Cancelled>().is_some());
         assert_eq!(fs::read(&arch).unwrap(), before);
         assert!(!part_path(&arch).exists());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn add_encrypted_zip_requires_and_verifies_password() {
+        let (out, arch) = build(Some(Format::Zip), "pw_add.zip", Some("gizli"));
+        let before = fs::read(&arch).unwrap();
+        let extra = out.join("extra.txt");
+        fs::write(&extra, b"yeni veri").unwrap();
+
+        let e = add(&arch, &[extra.clone()], "", &opts(None), &mut |_| {}, &|| false).unwrap_err();
+        assert_eq!(e.downcast_ref::<PasswordError>(), Some(&PasswordError::Required), "{e:?}");
+        assert_eq!(fs::read(&arch).unwrap(), before);
+
+        let e = add(&arch, &[extra.clone()], "", &opts(Some("yanlis")), &mut |_| {}, &|| false).unwrap_err();
+        assert_eq!(e.downcast_ref::<PasswordError>(), Some(&PasswordError::Wrong), "{e:?}");
+        assert_eq!(fs::read(&arch).unwrap(), before);
+
+        add(&arch, &[extra], "", &opts(Some("gizli")), &mut |_| {}, &|| false).unwrap();
+        let dest = out.join("d");
+        extract_with(&arch, &dest, &opts(Some("gizli")), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(dest.join("extra.txt")).unwrap(), b"yeni veri");
+
+        // Deleting/renaming without password still works via raw copy.
+        delete(&arch, &["proje/a.txt".into()], &opts(None), &mut |_| {}, &|| false).unwrap();
+        let n = names(&arch, &opts(None));
+        assert!(!n.contains(&"proje/a.txt".to_string()), "{n:?}");
         let _ = fs::remove_dir_all(&out);
     }
 }
