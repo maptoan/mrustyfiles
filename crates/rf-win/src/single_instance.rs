@@ -544,14 +544,17 @@ mod app_tests {
         };
         is_up.recv().unwrap();
         assert!(is_announced(&what));
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let waiter = {
             let what = what.clone();
             std::thread::spawn(move || {
                 let t = std::time::Instant::now();
+                started_tx.send(()).unwrap();
                 assert!(wait_until_gone(&what));
                 t.elapsed()
             })
         };
+        started_rx.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(150));
         assert!(!waiter.is_finished(), "it waits while the owner keeps the sign");
         go.send(()).unwrap();
