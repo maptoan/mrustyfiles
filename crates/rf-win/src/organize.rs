@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rf_core::organize::safety::{ProtectedPaths, is_inside, is_partial_download, norm};
 use rf_core::organize::{Dest, FileFact, FileKind, Step, numbered_name};
 use rf_core::{Entry, attrs};
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{COPY_FILE_FAIL_IF_EXISTS, COPYFILE_FLAGS, COPYFILE2_EXTENDED_PARAMETERS, CopyFile2, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeNameForVolumeMountPointW, MoveFileExW};
 use windows::core::PCWSTR;
 
 use crate::wide::{long_path, wide};
@@ -300,20 +300,64 @@ pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-static COPY_TOKENS: AtomicU64 = AtomicU64::new(1);
-
 /// A move to another drive. The shell's own copy-and-delete writes straight to the final name, so
 /// a crash leaves a half file there and a failed delete of the source leaves a second copy. This
 /// copies to a name nobody else uses (a `.part` file, which every organizer pass ignores), renames it
 /// into place without replacing anything, and only then removes the source; if that last step is
 /// refused the copy is taken away again and the file stays where it was.
+/// Verifies that `dst` matches `src` in byte size and modification time (with 2 s slack for FAT/exFAT).
+fn verify_copied(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let ma = std::fs::metadata(src)?;
+    let mb = std::fs::metadata(dst)?;
+    if ma.len() != mb.len() {
+        return Err(std::io::Error::other(format!(
+            "copy verification failed: size mismatch ({} != {})",
+            mb.len(),
+            ma.len()
+        )));
+    }
+    if let (Ok(x), Ok(y)) = (ma.modified(), mb.modified()) {
+        let diff = x.duration_since(y).or_else(|_| y.duration_since(x)).unwrap_or(std::time::Duration::MAX);
+        if diff > std::time::Duration::from_secs(2) {
+            return Err(std::io::Error::other("copy verification failed: mtime mismatch"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::hash::{BuildHasher, Hasher};
     if exists(to) {
         return Err(std::io::ErrorKind::AlreadyExists.into());
     }
     let dir = to.parent().unwrap_or(Path::new(""));
-    let tmp = dir.join(format!(".rf-moving-{}-{}.part", std::process::id(), COPY_TOKENS.fetch_add(1, Ordering::Relaxed)));
-    if let Err(e) = std::fs::copy(verbatim(from), verbatim(&tmp)) {
+    let token = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let tmp = dir.join(format!(".rf-moving-{}-{:016x}.part", std::process::id(), token));
+    let (s, d) = (long_path(from), long_path(&tmp));
+    let params = COPYFILE2_EXTENDED_PARAMETERS {
+        dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS>() as u32,
+        dwCopyFlags: COPYFILE_FLAGS(COPY_FILE_FAIL_IF_EXISTS.0),
+        pfCancel: std::ptr::null_mut(),
+        pProgressRoutine: None,
+        pvCallbackContext: std::ptr::null_mut(),
+    };
+    if let Err(e) = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some(&params)) } {
+        remove_own_file(&tmp);
+        return Err(std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF));
+    }
+    let vfrom = verbatim(from);
+    let vtmp = verbatim(&tmp);
+    let src_mtime = std::fs::metadata(&vfrom).and_then(|m| m.modified()).ok();
+    if let Err(e) = crate::fileinfo::copy_zone_identifier(&vfrom, &vtmp) {
+        remove_own_file(&tmp);
+        return Err(e);
+    }
+    if let Some(t) = src_mtime {
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&vtmp) {
+            let _ = f.set_modified(t);
+        }
+    }
+    if let Err(e) = verify_copied(&vfrom, &vtmp) {
         remove_own_file(&tmp);
         return Err(e);
     }
@@ -1341,6 +1385,35 @@ mod tests {
         assert!(copy_then_remove(&c, &d.p(r"hedef\c.txt")).is_err());
         assert!(c.exists());
         assert_eq!(names(&d.p("hedef")), ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn copy_then_remove_preserves_zone_and_mtime() {
+        let d = Dir::new("xcopy_motw");
+        let a = d.write("z.txt", "motw-payload");
+        let fixed = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_650_000_000);
+        std::fs::OpenOptions::new().write(true).open(&a).unwrap().set_modified(fixed).unwrap();
+        let zone = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        crate::fileinfo::write_zone_identifier(&a, zone).unwrap();
+
+        let target = d.p(r"hedef\z.txt");
+        std::fs::create_dir_all(d.p("hedef")).unwrap();
+        copy_then_remove(&a, &target).unwrap();
+
+        assert!(!a.exists());
+        assert_eq!(crate::fileinfo::read_zone_identifier(&target).as_deref(), Some(zone.as_slice()));
+        let got_mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let diff = got_mtime.duration_since(fixed).or_else(|_| fixed.duration_since(got_mtime)).unwrap();
+        assert!(diff <= std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn verify_copied_rejects_truncated_destination() {
+        let d = Dir::new("xcopy_trunc");
+        let src = d.write("src.bin", "abcdef");
+        let dst = d.write("dst.bin", "abc");
+        assert!(verify_copied(&src, &dst).is_err());
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "abcdef");
     }
 
     #[test]
