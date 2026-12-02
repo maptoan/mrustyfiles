@@ -826,6 +826,7 @@ mod important_tests {
         assert!(!any_important(&list, "0.8.5", "0.8.6"), "the important one is after the target");
         assert!(!any_important(&[rel("v0.8.7", false)], "0.8.6", "0.8.7"));
         assert!(!any_important(&list, "x", "0.8.9"), "an unreadable version: ordinary");
+    }
 
     #[test]
     fn empty_sha256_is_rejected() {
@@ -844,6 +845,7 @@ mod important_tests {
             ..Default::default()
         });
         assert!(super::validate_update_checksums(&info).is_err());
+    }
 
     #[test]
     fn unsigned_pe_is_rejected() {
@@ -891,7 +893,5 @@ mod important_tests {
                 }
             }
         }
-    }
-    }
     }
 }

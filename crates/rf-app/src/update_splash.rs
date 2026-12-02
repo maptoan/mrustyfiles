@@ -276,6 +276,7 @@ mod tests {
         assert_eq!((f.buffer().width(), f.buffer().height()), (1040, 600));
         let ms = std::time::Duration::from(f.delay()).as_millis();
         assert!((25..=40).contains(&ms), "{ms} ms a frame");
+    }
 
     #[test]
     fn splash_dir_uses_random_unique_names() {
@@ -286,6 +287,5 @@ mod tests {
         assert_ne!(d1, d2);
         assert!(d1.exists() && d2.exists());
         let _ = std::fs::remove_dir_all(&base);
-    }
     }
 }
