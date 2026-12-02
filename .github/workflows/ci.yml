@@ -22,7 +22,11 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
       - name: Release build
-        run: cargo build --release --locked -p rf-app -p rf-dialog
+        run: cargo build --release --locked -p rf-app -p rf-shellguard
+      - name: Release DLL build
+        run: cargo build --profile release-dll --locked -p rf-dialog
+      - name: Test (rf-dialog release-dll)
+        run: cargo test --profile release-dll -p rf-dialog --locked
 
   build-arm64:
     # Windows on ARM: cross-compiled on the x64 runner, so it is built but not tested (the tests above cover the shared code).
@@ -36,7 +40,9 @@ jobs:
           targets: aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Release build (ARM64)
-        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p rf-app -p rf-dialog -p rf-shellguard
+        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p rf-app -p rf-shellguard
+      - name: Release DLL build (ARM64)
+        run: cargo build --profile release-dll --locked --target aarch64-pc-windows-msvc -p rf-dialog
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rustyfiles-arm64
@@ -44,6 +50,6 @@ jobs:
             target/aarch64-pc-windows-msvc/release/rustyfiles.exe
             target/aarch64-pc-windows-msvc/release/directlook.exe
             target/aarch64-pc-windows-msvc/release/rustyfiles-shellguard.exe
-            target/aarch64-pc-windows-msvc/release/rustyfiles_dialog.dll
+            target/aarch64-pc-windows-msvc/release-dll/rustyfiles_dialog.dll
             LICENSE
           if-no-files-found: error

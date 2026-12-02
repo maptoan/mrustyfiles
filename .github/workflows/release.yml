@@ -36,10 +36,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Build
         # (rf-shellguard: the small program that puts Explorer's taskbar back if the dock dies; without it the dock leaves the taskbar alone)
-        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard
+        run: cargo build --release --locked -p rf-app -p rf-shellguard
+      - name: Build (DLL)
+        run: cargo build --profile release-dll --locked -p rf-dialog
       - name: Build (ARM64)
         # Windows on ARM, cross-compiled on this x64 runner (ring needs clang for it; the runner image has LLVM on its PATH)
-        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p rf-app -p rf-dialog -p rf-shellguard
+        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p rf-app -p rf-shellguard
+      - name: Build (DLL, ARM64)
+        run: cargo build --profile release-dll --locked --target aarch64-pc-windows-msvc -p rf-dialog
       - name: Version
         id: v
         shell: pwsh
@@ -51,10 +55,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory publish | Out-Null
-          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles_dialog.dll, LICENSE publish
+          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release-dll/rustyfiles_dialog.dll, LICENSE publish
           New-Item -ItemType Directory publish-arm64 | Out-Null
           $a = 'target/aarch64-pc-windows-msvc/release'
-          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles_dialog.dll", LICENSE publish-arm64
+          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", target/aarch64-pc-windows-msvc/release-dll/rustyfiles_dialog.dll, LICENSE publish-arm64
       # The program files are signed BEFORE packing: Velopack puts them into Setup.exe, the portable zip and the update packages, so
       # what gets installed is signed. One request for both architectures (.signpath/binaries.xml).
       - name: Stage binaries for signing

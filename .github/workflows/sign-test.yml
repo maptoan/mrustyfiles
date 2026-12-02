@@ -30,9 +30,13 @@ jobs:
           targets: aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Build
-        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard
+        run: cargo build --release --locked -p rf-app -p rf-shellguard
+      - name: Build (DLL)
+        run: cargo build --profile release-dll --locked -p rf-dialog
       - name: Build (ARM64)
-        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p rf-app -p rf-dialog -p rf-shellguard
+        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p rf-app -p rf-shellguard
+      - name: Build (DLL, ARM64)
+        run: cargo build --profile release-dll --locked --target aarch64-pc-windows-msvc -p rf-dialog
       - name: Version
         id: v
         shell: pwsh
@@ -45,8 +49,8 @@ jobs:
         run: |
           New-Item -ItemType Directory unsigned-binaries/x64, unsigned-binaries/arm64 -Force | Out-Null
           $a = 'target/aarch64-pc-windows-msvc/release'
-          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles_dialog.dll unsigned-binaries/x64
-          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles_dialog.dll" unsigned-binaries/arm64
+          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release-dll/rustyfiles_dialog.dll unsigned-binaries/x64
+          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", target/aarch64-pc-windows-msvc/release-dll/rustyfiles_dialog.dll unsigned-binaries/arm64
       - name: Upload binaries for signing
         id: unsigned-binaries
         # v7.0.2, pinned to its commit
