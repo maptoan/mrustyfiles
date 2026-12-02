@@ -14637,5 +14637,11 @@
   "key": "en:Extract anyway",
   "tr": "Yine de çıkar",
   "en": "Extract anyway"
+ },
+ {
+  "id": "105f82a6",
+  "key": "Hedef kaynağın içinde olamaz",
+  "tr": "Hedef kaynağın içinde olamaz",
+  "en": "The destination cannot be inside the source"
  }
 ]
