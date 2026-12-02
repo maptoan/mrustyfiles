@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use gpui_kit::AppContext;
 use rf_core::{Entry, EntryKind};
 
 use crate::t;
@@ -75,7 +76,11 @@ pub fn set_password(archive: &Path, pw: Option<String>) {
 }
 
 pub fn options(archive: &Path) -> rf_archive::Options {
-    rf_archive::Options { password: PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(archive).cloned()), ..Default::default() }
+    rf_archive::Options {
+        password: PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(archive).cloned()),
+        zone_identifier: rf_win::fileinfo::read_zone_identifier(archive),
+        ..Default::default()
+    }
 }
 
 /// Prefix of a listing error that asks for the archive's password.
@@ -372,12 +377,9 @@ pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &
             None => groups.push((a, vec![i], vec![inner])),
         }
     }
-    static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     for (archive, idx, inners) in groups {
         let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
+        let dir = create_unique_temp_dir(&stem)?;
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
         opts.max_bytes = max_bytes;
@@ -397,30 +399,154 @@ pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &
     Ok(out)
 }
 
-/// Deletes extraction folders older than two days (an app may still have a newer one open).
-pub fn clean_temp() {
-    let Ok(rd) = std::fs::read_dir(temp_root()) else { return };
-    let old = std::time::Duration::from_secs(2 * 24 * 3600);
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+fn create_unique_temp_dir(stem: &str) -> anyhow::Result<PathBuf> {
+    let root = temp_root();
+    std::fs::create_dir_all(&root)?;
+    for _ in 0..16 {
+        let dir = root.join(format!("{stem}-{:016x}", random_u64()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("could not create unique temp directory")
+}
+
+fn is_reparse_point(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        m.file_type().is_symlink()
+    }
+}
+
+fn clean_temp_in(root: &Path, old: std::time::Duration) {
+    let Ok(rd) = std::fs::read_dir(root) else { return };
     for e in rd.flatten() {
-        let Ok(m) = e.metadata() else { continue };
+        let path = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
         let age = m.created().or_else(|_| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if m.is_dir() && age.is_some_and(|a| a > old) {
-            let _ = std::fs::remove_dir_all(e.path());
+        if !age.is_some_and(|a| a > old) {
+            continue;
+        }
+        if is_reparse_point(&m) {
+            if std::fs::remove_dir(&path).is_err() {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if m.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
 }
 
-/// Opens items inside archives: extracts just them (Status Center shows progress and errors),
-/// then opens each with its default app.
-pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
-    if paths.is_empty() {
-        return;
+/// Deletes extraction folders older than two days (an app may still have a newer one open).
+pub fn clean_temp() {
+    clean_temp_in(&temp_root(), std::time::Duration::from_secs(2 * 24 * 3600));
+}
+
+const TEMP_HEADROOM: u64 = 256 << 20;
+
+fn temp_max_bytes() -> u64 {
+    free_space_at(&temp_root())
+        .map(|f| f.saturating_sub(TEMP_HEADROOM))
+        .unwrap_or(1 << 30)
+}
+
+fn estimated_selected_bytes(paths: &[PathBuf]) -> u64 {
+    let mut groups: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for p in paths {
+        if p.exists() {
+            continue;
+        }
+        let Some((a, inner)) = split(p) else { continue };
+        let inner_str = inner.to_string_lossy().replace("\\", "/").trim_matches('/').to_string();
+        match groups.iter_mut().find(|g| g.0 == a) {
+            Some(g) => g.1.push(inner_str),
+            None => groups.push((a, vec![inner_str])),
+        }
     }
+    let mut total = 0u64;
+    for (archive, inners) in groups {
+        let Ok(l) = listing(&archive) else { continue };
+        for e in l.iter() {
+            let ep = e.path.replace("\\", "/");
+            let ep = ep.trim_matches('/');
+            let matched = inners.iter().any(|sel| {
+                sel.is_empty()
+                    || ep == sel
+                    || ep.strip_prefix(sel.as_str()).is_some_and(|r| r.starts_with("/"))
+            });
+            if matched {
+                total = total.saturating_add(e.size);
+            }
+        }
+    }
+    total
+}
+
+fn confirm_temp_space(
+    cx: &mut gpui_kit::App,
+    est: u64,
+    max_bytes: u64,
+    proceed: impl Fn(&mut gpui_kit::App) + 'static,
+) {
+    let proceed = std::rc::Rc::new(proceed);
+    if est > max_bytes {
+        if let Some(w) = cx.active_window() {
+            let proceed_btn = proceed.clone();
+            let shown = w
+                .update(cx, |_, window, cx| {
+                    crate::prompt::show(
+                        crate::i18n::tx("Geçici klasörde yeterli alan olmayabilir", "Not enough space in temp folder"),
+                        Some(
+                            crate::i18n::tx(
+                                "Seçili öğeler geçici klasördeki boş alanı (256 MiB pay hariç) aşabilir. Yine de çıkarılsın mı?",
+                                "The selected items may exceed the free space in the temp folder (after a 256 MiB margin). Extract anyway?",
+                            )
+                            .to_string(),
+                        ),
+                        None,
+                        vec![
+                            crate::prompt::Button::new(
+                                crate::i18n::tx("Yine de çıkar", "Extract anyway"),
+                                crate::prompt::Kind::Primary,
+                                move |_, _, cx| {
+                                    proceed_btn(cx);
+                                    Ok(())
+                                },
+                            ),
+                            crate::prompt::Button::cancel(),
+                        ],
+                        window,
+                        cx,
+                    );
+                })
+                .is_ok();
+            if shown {
+                return;
+            }
+        }
+    }
+    proceed(cx);
+}
+
+fn start_open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>, max_bytes: u64) {
     let title = format!("{} {}", t!("Arşivden açılıyor:"), names(&paths));
     crate::status_center::start(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let real = match extract_items_max(&paths, Some(max_bytes), &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
@@ -432,13 +558,98 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
     });
 }
 
-/// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
-/// paste what was there before), the items are extracted, then the copies go on the clipboard
-/// unless something else was copied meanwhile. Cut copies: the archive is left as it is.
-pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
+const DANGEROUS_EXTS: [&str; 17] = [
+    "exe", "com", "bat", "cmd", "ps1", "vbs", "js", "jse", "wsf", "wsh", "msi", "msp", "scr", "hta", "lnk", "cpl", "reg",
+];
+
+pub fn is_dangerous_executable_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| DANGEROUS_EXTS.iter().any(|d| d.eq_ignore_ascii_case(e)))
+}
+
+fn dangerous_executable_names(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|p| is_dangerous_executable_name(p))
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect()
+}
+
+fn confirm_dangerous_open(
+    cx: &mut gpui_kit::App,
+    paths: &[PathBuf],
+    proceed: impl Fn(&mut gpui_kit::App) + 'static,
+) {
+    let proceed = std::rc::Rc::new(proceed);
+    let names = dangerous_executable_names(paths);
+    if !names.is_empty() {
+        if let Some(w) = cx.active_window() {
+            let proceed_btn = proceed.clone();
+            let list = names.join(", ");
+            let msg = format!(
+                "{}\n\n{list}",
+                crate::i18n::tx(
+                    "Bu dosya varsayılan uygulama ile açılacak ve çalıştırılabilir kod içerebilir. Devam etmek istiyor musunuz?",
+                    "This file will be opened with its default application and may run executable code. Continue?",
+                )
+            );
+            let shown = w
+                .update(cx, |_, window, cx| {
+                    crate::prompt::show(
+                        crate::i18n::tx("Çalıştırılabilir dosya uyarısı", "Executable file warning"),
+                        Some(msg.clone()),
+                        None,
+                        vec![
+                            crate::prompt::Button::new(
+                                crate::i18n::tx("Yine de aç", "Open anyway"),
+                                crate::prompt::Kind::Primary,
+                                move |_, _, cx| {
+                                    proceed_btn(cx);
+                                    Ok(())
+                                },
+                            ),
+                            crate::prompt::Button::cancel(),
+                        ],
+                        window,
+                        cx,
+                    );
+                })
+                .is_ok();
+            if shown {
+                return;
+            }
+        }
+    }
+    proceed(cx);
+}
+
+/// Opens items inside archives: extracts just them (Status Center shows progress and errors),
+/// then opens each with its default app.
+pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
+    let paths_for_probe = paths.clone();
+    confirm_dangerous_open(cx, &paths, move |cx| {
+        let paths = paths_for_probe.clone();
+        let probe = cx.background_spawn({
+            let paths = paths.clone();
+            async move { (temp_max_bytes(), estimated_selected_bytes(&paths)) }
+        });
+        cx.spawn(async move |cx| {
+            let (max_bytes, est) = probe.await;
+            cx.update(|cx| {
+                confirm_temp_space(cx, est, max_bytes, move |cx| {
+                    start_open_items(cx, paths.clone(), max_bytes);
+                });
+            });
+        })
+        .detach();
+    });
+}
+
+fn start_copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>, max_bytes: u64) {
     let (tx, rx) = std::sync::mpsc::channel();
     rf_win::sta::run(move |owner| {
         if let Err(e) = rf_win::clipboard::clear(owner) {
@@ -451,7 +662,7 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let real = match extract_items_max(&paths, Some(max_bytes), &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
@@ -467,6 +678,28 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         rx.recv().map_err(|_| anyhow::anyhow!("pano"))??;
         Ok(true)
     });
+}
+
+/// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
+/// paste what was there before), the items are extracted, then the copies go on the clipboard
+/// unless something else was copied meanwhile. Cut copies: the archive is left as it is.
+pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let probe = cx.background_spawn({
+        let paths = paths.clone();
+        async move { (temp_max_bytes(), estimated_selected_bytes(&paths)) }
+    });
+    cx.spawn(async move |cx| {
+        let (max_bytes, est) = probe.await;
+        cx.update(|cx| {
+            confirm_temp_space(cx, est, max_bytes, move |cx| {
+                start_copy_items(cx, paths.clone(), max_bytes);
+            });
+        });
+    })
+    .detach();
 }
 
 /// Copies extracted for DirectLook: (archive, mtime, inner) → file. Moving through an archive
@@ -633,5 +866,69 @@ mod tests {
             let _ = std::fs::remove_dir_all(p);
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unique_temp_dir_uses_random_hex_and_avoids_collisions() {
+        let a = create_unique_temp_dir("arsiv").unwrap();
+        let b = create_unique_temp_dir("arsiv").unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir());
+        assert!(b.is_dir());
+        let name_a = a.file_name().unwrap().to_string_lossy();
+        assert!(name_a.starts_with("arsiv-"));
+        assert_eq!(name_a.len(), "arsiv-".len() + 16);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn clean_temp_removes_old_junction_without_touching_target() {
+        let base = std::env::temp_dir().join(format!("rf-av-cleantemp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("temp_root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let keep = outside.join("keep.txt");
+        std::fs::write(&keep, b"important").unwrap();
+
+        let link = root.join("junc");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+        }
+
+        let normal_dir = root.join("normal");
+        std::fs::create_dir_all(normal_dir.join("sub")).unwrap();
+        std::fs::write(normal_dir.join("sub").join("old.txt"), b"x").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        clean_temp_in(&root, std::time::Duration::from_millis(5));
+
+        assert!(std::fs::symlink_metadata(&link).is_err(), "junction/symlink should be removed");
+        assert!(!normal_dir.exists(), "normal old dir should be removed");
+        assert!(keep.is_file(), "target file outside temp_root must stay intact");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dangerous_executable_extension_classification() {
+        assert!(is_dangerous_executable_name(Path::new("setup.EXE")));
+        assert!(is_dangerous_executable_name(Path::new("C:\\dir\\run.ps1")));
+        assert!(!is_dangerous_executable_name(Path::new("notes.txt")));
+        assert!(!is_dangerous_executable_name(Path::new("archive.tar.gz")));
+        assert!(!is_dangerous_executable_name(Path::new("README")));
     }
 }
