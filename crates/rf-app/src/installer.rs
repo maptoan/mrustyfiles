@@ -224,10 +224,6 @@ fn fake_check(download: bool) {
     use std::thread::sleep;
     set(State::Checking);
     sleep(Duration::from_millis(1500));
-            if let Err(e) = validate_update_checksums(&info) {
-                set(State::Failed(e));
-                return;
-            }
     if !download {
         set(State::Available("9.9.9".into()));
         return;
