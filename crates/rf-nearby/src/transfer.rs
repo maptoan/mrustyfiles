@@ -1052,8 +1052,14 @@ async fn pair(
     inner.listener.pairing_code(peer_id.to_string(), code);
     let decision = tokio::select! {
         res = tokio::time::timeout(DECISION, rx) => res,
-        _ = conn.closed() => {
+        err = conn.closed() => {
             inner.end_pairing(peer_id, ticket);
+            if let quinn::ConnectionError::ApplicationClosed(e) = err {
+                if e.error_code == 3u32.into() {
+                    log::info!("nearby: pairing with {peer_id} gave way to another one");
+                    return Ok(());
+                }
+            }
             return Err(anyhow!("the other device ended the pairing"));
         }
     };
