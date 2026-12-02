@@ -69,7 +69,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -122,6 +122,8 @@ pub struct Options {
     /// extraction with an error, whatever the header claimed (a private security report: a small crafted archive selected for the
     /// preview could fill the temp folder). `None`: no limit (an extraction the user asked for, with its progress and its Cancel).
     pub max_bytes: Option<u64>,
+    /// Optional cancellation flag checked periodically by long listing loops (e.g. `list_with` on tar streams).
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Default byte budget for skipped (`!only.wants`) entries when `Options::max_bytes` is `None`.
@@ -648,10 +650,13 @@ pub fn list(path: &Path) -> Result<Vec<ArchiveEntry>> {
 }
 
 
-fn list_tar<R: Read>(stream: R, max_entries: usize) -> Result<Vec<ArchiveEntry>> {
+fn list_tar<R: Read>(stream: R, max_entries: usize, cancel: Option<&AtomicBool>) -> Result<Vec<ArchiveEntry>> {
     let mut out = Vec::new();
     let mut ar = tar::Archive::new(stream.take(LIST_TAR_DECODE_MAX));
     for (seen, e) in ar.entries().context("Tar okunamadı")?.enumerate() {
+        if seen & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(Cancelled.into());
+        }
         anyhow::ensure!(seen < max_entries, "Tar arşivinde çok fazla girdi var");
         let e = e.context("Tar girdisi okunamadı")?;
         let h = e.header();
@@ -695,6 +700,9 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
             let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context("Zip dosyası okunamadı")?;
             let mut out = Vec::with_capacity(za.len());
             for i in 0..za.len() {
+                if i & 1023 == 0 && opts.cancel.as_deref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(Cancelled.into());
+                }
                 let f = za.by_index_raw(i).context("Zip girdisi okunamadı")?;
                 out.push(ArchiveEntry {
                     path: f.name().map(|n| names::entry_name(f.name_raw(), n).into_owned()).unwrap_or_default(),
@@ -728,7 +736,7 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
         Kind::Iso => iso::list(path, opts),
         k if is_tar(k) => {
             let counter = Rc::new(Cell::new(0));
-            list_tar(open_stream(k, path, counter)?, LIST_TAR_MAX)
+            list_tar(open_stream(k, path, counter)?, LIST_TAR_MAX, opts.cancel.as_deref())
         }
         k => {
             // Single compressed file.
@@ -3026,8 +3034,31 @@ mod tests {
             }
             tb.finish().unwrap();
         }
-        let err = list_tar(&buf[..], 10).unwrap_err();
+        let err = list_tar(&buf[..], 10, None).unwrap_err();
         assert!(format!("{err:#}").contains("fazla girdi"), "{err:#}");
+    }
+
+    #[test]
+    fn list_tar_cancel_flag_returns_cancelled() {
+        let out = tmp("list_tar_cancel");
+        let arch = out.join("many.tar");
+        {
+            let mut tb = tar::Builder::new(File::create(&arch).unwrap());
+            let data = b"hello";
+            for i in 0..50u32 {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                tb.append_data(&mut h, format!("f_{i}.txt"), &data[..]).unwrap();
+            }
+            tb.finish().unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(true));
+        let opts = Options { cancel: Some(cancel), ..Default::default() };
+        let err = list_with(&arch, &opts).unwrap_err();
+        assert!(err.downcast_ref::<Cancelled>().is_some(), "{err:#}");
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]
