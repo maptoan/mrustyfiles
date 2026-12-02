@@ -2242,11 +2242,25 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         let insp = inspect_repo_programs(&dir).unwrap();
         assert!(!insp.is_clean());
         trust_repo(&insp.canonical_root, &insp.inspect_hash);
-        if let Err(e) = commit_all(&dir, "trusted commit") {
+        assert!(
+            is_repo_trusted(&insp.canonical_root, &insp.inspect_hash),
+            "trust_repo must mark canonical_root+hash as trusted"
+        );
+        let insp2 = inspect_repo_programs(&dir).unwrap();
+        if insp2.inspect_hash != insp.inspect_hash {
             panic!(
-                "trusted commit failed (test_hash={}, test_findings={}, canon={}): {e:?}",
+                "immediate re-inspect hash drifted: h1={}, h2={}, f1={:?}, f2={:?}",
+                insp.inspect_hash, insp2.inspect_hash, insp.findings, insp2.findings
+            );
+        }
+        if let Err(e) = commit_all(&dir, "trusted commit") {
+            let insp3 = inspect_repo_programs(&dir).unwrap();
+            panic!(
+                "trusted commit failed (test_hash={}, test_findings={:?}, after_hash={}, after_findings={:?}, canon={}): {e:?}",
                 insp.inspect_hash,
-                insp.findings.len(),
+                insp.findings,
+                insp3.inspect_hash,
+                insp3.findings,
                 insp.canonical_root.display()
             );
         }
