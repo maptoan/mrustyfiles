@@ -689,7 +689,7 @@ pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<W
                     target.set_extension(ext);
                 }
             }
-            if target.exists() && s.req.overwrite_prompt {
+            if std::fs::symlink_metadata(&target).is_ok() && s.req.overwrite_prompt {
                 let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let ws_handle = cx.entity().downgrade();
                 let t2 = target.clone();
