@@ -93,17 +93,154 @@ fn is_pick_pipe(pipe: &str) -> bool {
         && pipe[PREFIX.len()..].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// Decides whether a picker pipe peer is trusted.
+/// Rejects when the user SID differs, when the module snapshot succeeded without finding
+/// `rustyfiles_dialog.dll`, or when a non-zero `req.owner` HWND belongs to a different PID.
+pub(crate) fn peer_ok(same_user: bool, dll_found: Option<bool>, owner_pid_matches: Option<bool>) -> bool {
+    same_user && dll_found != Some(false) && owner_pid_matches != Some(false)
+}
+
+struct OwnedHandle(windows::Win32::Foundation::HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+fn process_user_sid(proc_handle: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::OpenProcessToken;
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).ok()?;
+        let _token_guard = OwnedHandle(token);
+        let mut need = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut need);
+        if need == 0 || need > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+        GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), need, &mut need).ok()?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut text = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
+        let sid = text.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        sid
+    }
+}
+
+fn server_has_dialog_dll(server_pid: u32) -> Option<bool> {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PARTIAL_COPY};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+    };
+
+    let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, server_pid) } {
+        Ok(h) => OwnedHandle(h),
+        Err(e) if e.code() == ERROR_PARTIAL_COPY.to_hresult() || e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            return None;
+        }
+        Err(_) => return Some(false),
+    };
+    let mut me = MODULEENTRY32W {
+        dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut more = unsafe { Module32FirstW(snap.0, &mut me) }.is_ok();
+    while more {
+        let n = me.szModule.iter().position(|&c| c == 0).unwrap_or(me.szModule.len());
+        let name = String::from_utf16_lossy(&me.szModule[..n]);
+        if name.eq_ignore_ascii_case("rustyfiles_dialog.dll") {
+            return Some(true);
+        }
+        more = unsafe { Module32NextW(snap.0, &mut me) }.is_ok();
+    }
+    Some(false)
+}
+
+pub(crate) fn owner_pid_matches(owner: isize, server_pid: u32) -> Option<bool> {
+    if owner == 0 {
+        return None;
+    }
+    let mut owner_pid = 0u32;
+    let tid = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            windows::Win32::Foundation::HWND(owner as *mut _),
+            Some(&mut owner_pid),
+        )
+    };
+    Some(tid != 0 && owner_pid == server_pid)
+}
+
+fn verify_pipe_server(f: &File) -> std::io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let mut server_pid = 0u32;
+    unsafe { GetNamedPipeServerProcessId(HANDLE(f.as_raw_handle()), &mut server_pid) }.map_err(|e| {
+        log::warn!("picker request: GetNamedPipeServerProcessId failed: {e}");
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "pipe server pid unavailable")
+    })?;
+    if server_pid == 0 {
+        log::warn!("picker request: pipe server pid is 0, rejected");
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid pipe server pid"));
+    }
+
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid) }
+        .map(OwnedHandle)
+        .map_err(|e| {
+            log::warn!("picker request: OpenProcess({server_pid}) failed: {e}");
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "cannot inspect pipe server process")
+        })?;
+
+    let my_sid = process_user_sid(unsafe { GetCurrentProcess() });
+    let server_sid = process_user_sid(proc_handle.0);
+    let same_user = matches!((my_sid, server_sid), (Some(a), Some(b)) if a == b);
+    if !peer_ok(same_user, None, None) {
+        log::warn!("picker request: pipe server pid {server_pid} user SID mismatch, rejected");
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "pipe server user mismatch"));
+    }
+
+    let dll_found = server_has_dialog_dll(server_pid);
+    if !peer_ok(same_user, dll_found, None) {
+        log::warn!("picker request: pipe server pid {server_pid} missing rustyfiles_dialog.dll, rejected");
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "pipe server missing dialog dll"));
+    }
+
+    Ok(server_pid)
+}
+
+pub(crate) fn open_and_verify(pipe: &str) -> std::io::Result<(File, Request)> {
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(pipe)?;
+    let server_pid = verify_pipe_server(&f)?;
+    let req: Request = read_msg(&mut f)?;
+    let owner_ok = owner_pid_matches(req.owner, server_pid);
+    if !peer_ok(true, None, owner_ok) {
+        log::warn!(
+            "picker request: req.owner ({}) does not belong to pipe server pid {server_pid}, rejected",
+            req.owner
+        );
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "picker owner pid mismatch"));
+    }
+    Ok((f, req))
+}
+
 /// `--pick <pipe>` (or the same message from a second launch): read the request, open the window.
 pub fn begin(pipe: String, cx: &mut App) {
     if !is_pick_pipe(&pipe) {
         log::warn!("picker request: not a dialog's pipe, ignored: {pipe:?}");
         return;
     }
-    let task = cx.background_spawn(async move {
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&pipe)?;
-        let req: Request = read_msg(&mut f)?;
-        Ok::<_, std::io::Error>((f, req))
-    });
+    let task = cx.background_spawn(async move { open_and_verify(&pipe) });
     cx.spawn(async move |cx| match task.await {
         Ok((f, req)) => {
             cx.update(|cx| open_window(f, req, cx));
@@ -827,7 +964,7 @@ pub(crate) fn footer(ws: &mut Workspace, s: &Rc<PickSession>, p: &Palette, windo
 #[cfg(test)]
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
-    use super::{folder_choice, names_text, parse_names, renamed_for_type, resolve, save_ext};
+    use super::{OwnedHandle, folder_choice, names_text, open_and_verify, owner_pid_matches, parse_names, peer_ok, renamed_for_type, resolve, save_ext};
 
     /// Issue 424: the chosen file type decides the extension, as in Windows' own dialog.
     #[test]
@@ -874,6 +1011,72 @@ mod tests {
         assert_eq!(resolve(Some(Path::new(r"C:\a")), "b.txt"), Some(PathBuf::from(r"C:\a\b.txt")));
         assert_eq!(resolve(None, r"D:\x.txt"), Some(PathBuf::from(r"D:\x.txt")));
         assert_eq!(resolve(None, "x.txt"), None);
+    }
+
+    #[test]
+    fn peer_ok_boundary_combinations() {
+        for dll in [None, Some(false), Some(true)] {
+            for owner in [None, Some(false), Some(true)] {
+                assert!(!peer_ok(false, dll, owner), "same_user=false must reject: dll={dll:?} owner={owner:?}");
+            }
+        }
+        for owner in [None, Some(false), Some(true)] {
+            assert!(!peer_ok(true, Some(false), owner), "dll_found=Some(false) must reject: owner={owner:?}");
+        }
+        for dll in [None, Some(true)] {
+            assert!(!peer_ok(true, dll, Some(false)), "owner_pid_matches=Some(false) must reject: dll={dll:?}");
+        }
+        for dll in [None, Some(true)] {
+            for owner in [None, Some(true)] {
+                assert!(peer_ok(true, dll, owner), "trusted combination must pass: dll={dll:?} owner={owner:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn owner_pid_matches_checks_window_process() {
+        assert_eq!(owner_pid_matches(0, std::process::id()), None);
+        let desktop = unsafe { windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow() };
+        assert!(!desktop.is_invalid(), "GetDesktopWindow must return a valid HWND");
+        assert_eq!(owner_pid_matches(desktop.0 as isize, std::process::id()), Some(false));
+    }
+
+    #[test]
+    fn open_and_verify_rejects_pipe_without_dialog_dll() {
+        use windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+        use windows::Win32::System::Pipes::{
+            ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+        use windows::core::HSTRING;
+
+        let name = format!(r"\\.\pipe\rustyfiles-pick-test-{}", std::process::id());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let name_srv = name.clone();
+        let server = std::thread::spawn(move || {
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    &HSTRING::from(name_srv.as_str()),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    None,
+                )
+            };
+            assert!(!pipe.is_invalid(), "CreateNamedPipeW failed");
+            let _guard = OwnedHandle(pipe);
+            tx.send(()).unwrap();
+            let res = unsafe { ConnectNamedPipe(pipe, None) };
+            let connected = res.is_ok() || res.err().is_some_and(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult());
+            assert!(connected, "ConnectNamedPipe failed");
+        });
+        rx.recv().unwrap();
+        let err = open_and_verify(&name).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        server.join().unwrap();
     }
 }
 
