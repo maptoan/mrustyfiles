@@ -2401,14 +2401,12 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert!(status(&dir).is_ok());
         assert!(!evil_marker.exists(), "worktree filter ran during status");
 
-        // Switch to simulated LFS filter and test trust lifecycle
+        // Simulated filter uses a dedicated driver name (simlfs) so global git-lfs on test machines does not interfere. Real LFS hook normalization is covered by inspect_repo_programs_normalizes_standard_lfs_hooks_and_hashes_custom_content.
         let _ = git(&dir, &["config", "--worktree", "--unset", "filter.evil.clean"]);
         let lfs_marker = dir.join("lfs-ran");
         let lfs_cmd = format!("echo x > \"{}\" && cat", lfs_marker.display()).replace(char::from(92), "/");
-        assert!(git(&dir, &["config", "filter.lfs.clean", &lfs_cmd]));
-        assert!(git(&dir, &["config", "filter.lfs.smudge", "cat"]));
-        assert!(git(&dir, &["config", "filter.lfs.process", ""]));
-        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs").unwrap();
+        assert!(git(&dir, &["config", "filter.simlfs.clean", &lfs_cmd]));
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=simlfs").unwrap();
         std::fs::write(dir.join("data.bin"), "abc").unwrap();
 
         assert!(status(&dir).is_ok());
