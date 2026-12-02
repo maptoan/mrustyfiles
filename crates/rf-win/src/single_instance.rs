@@ -2,8 +2,8 @@
 //! later launches forward their arguments (paths) through the pipe and exit.
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE, GetLastError,
-    HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE,
+    GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
@@ -313,7 +313,8 @@ fn connect_overlapped(pipe: HANDLE) -> bool {
     let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
     match unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) } {
         Ok(()) => true,
-        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+        // ERROR_NO_DATA: client connected, wrote, and closed its handle before ConnectNamedPipe ran; buffered bytes remain readable.
+        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() || e.code() == ERROR_NO_DATA.to_hresult() => true,
         Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
             if unsafe { WaitForSingleObject(ev, INFINITE) } != WAIT_OBJECT_0 {
                 unsafe {
@@ -324,7 +325,11 @@ fn connect_overlapped(pipe: HANDLE) -> bool {
                 return false;
             }
             let mut transferred = 0u32;
-            unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, false) }.is_ok()
+            match unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, false) } {
+                Ok(()) => true,
+                Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => true,
+                Err(_) => false,
+            }
         }
         Err(_) => false,
     }
@@ -404,10 +409,10 @@ pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static)
                     return;
                 };
                 if !connect_overlapped(pipe) {
+                    listening = create_pipe(&pipe_name, false, &sd);
                     unsafe {
                         let _ = CloseHandle(pipe);
                     }
-                    listening = create_pipe(&pipe_name, false, &sd);
                     continue;
                 }
                 // The NEXT instance is made before this client is served: while this one is read and closed there is always a pipe
