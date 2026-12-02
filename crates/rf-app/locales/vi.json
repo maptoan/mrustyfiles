@@ -2414,5 +2414,7 @@
   "33b9c22d": "Không đủ dung lượng trống",
   "e661dd29": "Ổ đĩa đích có thể không đủ dung lượng trống. Vẫn tiếp tục giải nén?",
   "d92ac0fa": "Vẫn giải nén",
-  "105f82a6": "Đích không thể nằm trong nguồn"
+  "105f82a6": "Đích không thể nằm trong nguồn",
+  "783eac0a": "Không đủ dung lượng trống trong thư mục tạm",
+  "d89910b4": "Các mục đã chọn có thể vượt quá dung lượng trống trong thư mục tạm (sau khi trừ biên an toàn 256 MiB). Vẫn giải nén?"
 }

@@ -14643,5 +14643,17 @@
   "key": "Hedef kaynağın içinde olamaz",
   "tr": "Hedef kaynağın içinde olamaz",
   "en": "The destination cannot be inside the source"
+ },
+ {
+  "id": "783eac0a",
+  "key": "en:Not enough space in temp folder",
+  "tr": "Geçici klasörde yeterli alan olmayabilir",
+  "en": "Not enough space in temp folder"
+ },
+ {
+  "id": "d89910b4",
+  "key": "en:The selected items may exceed the free space in the temp folder (after a 256 MiB margin). Extract anyway?",
+  "tr": "Seçili öğeler geçici klasördeki boş alanı (256 MiB pay hariç) aşabilir. Yine de çıkarılsın mı?",
+  "en": "The selected items may exceed the free space in the temp folder (after a 256 MiB margin). Extract anyway?"
  }
 ]

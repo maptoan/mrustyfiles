@@ -454,17 +454,96 @@ pub fn clean_temp() {
     clean_temp_in(&temp_root(), std::time::Duration::from_secs(2 * 24 * 3600));
 }
 
-/// Opens items inside archives: extracts just them (Status Center shows progress and errors),
-/// then opens each with its default app.
-pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
-    if paths.is_empty() {
-        return;
+const TEMP_HEADROOM: u64 = 256 << 20;
+
+fn temp_max_bytes() -> u64 {
+    free_space_at(&temp_root())
+        .map(|f| f.saturating_sub(TEMP_HEADROOM))
+        .unwrap_or(1 << 30)
+}
+
+fn estimated_selected_bytes(paths: &[PathBuf]) -> u64 {
+    let mut groups: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for p in paths {
+        if p.exists() {
+            continue;
+        }
+        let Some((a, inner)) = split(p) else { continue };
+        let inner_str = inner.to_string_lossy().replace("\\", "/").trim_matches("/").to_string();
+        match groups.iter_mut().find(|g| g.0 == a) {
+            Some(g) => g.1.push(inner_str),
+            None => groups.push((a, vec![inner_str])),
+        }
     }
+    let mut total = 0u64;
+    for (archive, inners) in groups {
+        let Ok(l) = listing(&archive) else { continue };
+        for e in l.iter() {
+            let ep = e.path.replace("\\", "/");
+            let ep = ep.trim_matches("/");
+            let matched = inners.iter().any(|sel| {
+                sel.is_empty()
+                    || ep == sel
+                    || ep.strip_prefix(sel.as_str()).is_some_and(|r| r.starts_with("/"))
+            });
+            if matched {
+                total = total.saturating_add(e.size);
+            }
+        }
+    }
+    total
+}
+
+fn confirm_temp_space(
+    cx: &mut gpui_kit::App,
+    est: u64,
+    max_bytes: u64,
+    proceed: impl Fn(&mut gpui_kit::App) + 'static,
+) {
+    if est > max_bytes {
+        if let Some(w) = cx.active_window() {
+            let shown = w
+                .update(cx, |_, window, cx| {
+                    crate::prompt::show(
+                        crate::i18n::tx("Geçici klasörde yeterli alan olmayabilir", "Not enough space in temp folder"),
+                        Some(
+                            crate::i18n::tx(
+                                "Seçili öğeler geçici klasördeki boş alanı (256 MiB pay hariç) aşabilir. Yine de çıkarılsın mı?",
+                                "The selected items may exceed the free space in the temp folder (after a 256 MiB margin). Extract anyway?",
+                            )
+                            .to_string(),
+                        ),
+                        None,
+                        vec![
+                            crate::prompt::Button::new(
+                                crate::i18n::tx("Yine de çıkar", "Extract anyway"),
+                                crate::prompt::Kind::Primary,
+                                move |_, _, cx| {
+                                    proceed(cx);
+                                    Ok(())
+                                },
+                            ),
+                            crate::prompt::Button::cancel(),
+                        ],
+                        window,
+                        cx,
+                    );
+                })
+                .is_ok();
+            if shown {
+                return;
+            }
+        }
+    }
+    proceed(cx);
+}
+
+fn start_open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>, max_bytes: u64) {
     let title = format!("{} {}", t!("Arşivden açılıyor:"), names(&paths));
     crate::status_center::start(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let real = match extract_items_max(&paths, Some(max_bytes), &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
@@ -476,13 +555,28 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
     });
 }
 
-/// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
-/// paste what was there before), the items are extracted, then the copies go on the clipboard
-/// unless something else was copied meanwhile. Cut copies: the archive is left as it is.
-pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
+/// Opens items inside archives: extracts just them (Status Center shows progress and errors),
+/// then opens each with its default app.
+pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
+    let probe = cx.background_spawn({
+        let paths = paths.clone();
+        async move { (temp_max_bytes(), estimated_selected_bytes(&paths)) }
+    });
+    cx.spawn(async move |cx| {
+        let (max_bytes, est) = probe.await;
+        cx.update(|cx| {
+            confirm_temp_space(cx, est, max_bytes, move |cx| {
+                start_open_items(cx, paths.clone(), max_bytes);
+            });
+        });
+    })
+    .detach();
+}
+
+fn start_copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>, max_bytes: u64) {
     let (tx, rx) = std::sync::mpsc::channel();
     rf_win::sta::run(move |owner| {
         if let Err(e) = rf_win::clipboard::clear(owner) {
@@ -495,7 +589,7 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
         let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let real = match extract_items_max(&paths, Some(max_bytes), &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
@@ -511,6 +605,28 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         rx.recv().map_err(|_| anyhow::anyhow!("pano"))??;
         Ok(true)
     });
+}
+
+/// Ctrl+C on items inside an archive: the clipboard is emptied at once (a quick paste must not
+/// paste what was there before), the items are extracted, then the copies go on the clipboard
+/// unless something else was copied meanwhile. Cut copies: the archive is left as it is.
+pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let probe = cx.background_spawn({
+        let paths = paths.clone();
+        async move { (temp_max_bytes(), estimated_selected_bytes(&paths)) }
+    });
+    cx.spawn(async move |cx| {
+        let (max_bytes, est) = probe.await;
+        cx.update(|cx| {
+            confirm_temp_space(cx, est, max_bytes, move |cx| {
+                start_copy_items(cx, paths.clone(), max_bytes);
+            });
+        });
+    })
+    .detach();
 }
 
 /// Copies extracted for DirectLook: (archive, mtime, inner) → file. Moving through an archive
