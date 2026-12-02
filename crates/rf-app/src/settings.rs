@@ -1444,7 +1444,7 @@ impl Default for Settings {
             ferry_visibility: FerryVisibility::Trusted,
             ferry_name: String::new(),
             ferry_inbox: String::new(),
-            ferry_auto_accept_trusted: true,
+            ferry_auto_accept_trusted: false,
         }
     }
 }
