@@ -14541,5 +14541,17 @@
   "key": "Pencereler ve düz menüler opak olur, yazılar Windows'un ClearType yumuşatmasıyla çizilir. Yeniden açılan pencerelerde geçerli olur.",
   "tr": "Pencereler ve düz menüler opak olur, yazılar Windows'un ClearType yumuşatmasıyla çizilir. Yeniden açılan pencerelerde geçerli olur.",
   "en": "Windows and solid menus become opaque, and their text is drawn with Windows' ClearType smoothing. Applies to windows opened after the change."
+ },
+ {
+  "id": "5e142c42",
+  "key": "en:Allow in-process preview handler fallback",
+  "tr": "Önizleyici işlem içi yedeğine izin ver",
+  "en": "Allow in-process preview handler fallback"
+ },
+ {
+  "id": "c93d738a",
+  "key": "en:When off, only isolated prevhost.exe preview handlers run; some legacy handlers may not load",
+  "tr": "Kapatıldığında yalnızca izole prevhost.exe önizleyicileri çalışır; bazı eski önizleyiciler açılmayabilir",
+  "en": "When off, only isolated prevhost.exe preview handlers run; some legacy handlers may not load"
  }
 ]

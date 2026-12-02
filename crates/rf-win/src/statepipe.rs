@@ -35,23 +35,51 @@ fn sddl(sid: &str) -> String {
     format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)")
 }
 
+/// Owned Windows security descriptor allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+pub(crate) struct OwnedSd(PSECURITY_DESCRIPTOR);
+
+// SAFETY: A self-relative security descriptor from SDDL has no thread affinity and is only read during pipe creation.
+unsafe impl Send for OwnedSd {}
+unsafe impl Sync for OwnedSd {}
+
+impl OwnedSd {
+    pub(crate) fn as_attrs(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0.0,
+            bInheritHandle: false.into(),
+        }
+    }
+}
+
+impl Drop for OwnedSd {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+        }
+    }
+}
+
+/// Security descriptor granting full access only to the current user (by SID), SYSTEM, and Administrators.
+pub(crate) fn current_user_only_sd() -> Option<OwnedSd> {
+    let sid = crate::dock::startuser::current_sid()?;
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let text = wide(sddl(&sid));
+    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(text.as_ptr()), SDDL_REVISION_1, &mut sd, None) }.ok()?;
+    Some(OwnedSd(sd))
+}
+
 /// Serves the pipe on a thread of its own for as long as the process lives: each connection gets `answer()` and is closed. `false`
 /// when it could not be set up (no SID, or the pipe could not be made).
 pub fn serve(answer: impl Fn() -> String + Send + 'static) -> bool {
-    let Some(sid) = crate::dock::startuser::current_sid() else { return false };
+    let Some(sd) = current_user_only_sd() else { return false };
     let name = pipe_name();
-    let mut sd = PSECURITY_DESCRIPTOR::default();
-    let text = wide(sddl(&sid));
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(text.as_ptr()), SDDL_REVISION_1, &mut sd, None) }.is_err() {
-        return false;
-    }
-    let sd_addr = sd.0 as usize;
     std::thread::Builder::new()
         .name("rf-state-pipe".into())
         .spawn(move || {
             let w = wide(&name);
             loop {
-                let attrs = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd_addr as *mut _, bInheritHandle: false.into() };
+                let attrs = sd.as_attrs();
                 let pipe = unsafe {
                     CreateNamedPipeW(
                         PCWSTR(w.as_ptr()),
@@ -78,7 +106,6 @@ pub fn serve(answer: impl Fn() -> String + Send + 'static) -> bool {
                 }
                 let _ = unsafe { CloseHandle(pipe) };
             }
-            let _ = unsafe { LocalFree(Some(HLOCAL(sd_addr as *mut _))) };
         })
         .is_ok()
 }

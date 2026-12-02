@@ -2397,5 +2397,7 @@
  "5a520a49": "Chuyển thẻ bằng Ctrl+1–9",
  "67c42259": "Ctrl+1–8 chuyển đến thẻ tương ứng; Ctrl+9 chuyển đến thẻ cuối cùng hoặc thẻ thứ 9.",
  "6c618e39": "Ctrl+9 chuyển đến thẻ cuối cùng",
- "b1ad206c": "Khi tắt, Ctrl+9 chuyển đến thẻ thứ 9."
+ "b1ad206c": "Khi tắt, Ctrl+9 chuyển đến thẻ thứ 9.",
+ "5e142c42": "Cho phép dự phòng trình xem trước trong tiến trình",
+ "c93d738a": "Khi tắt, chỉ chạy các trình xem trước prevhost.exe tách biệt; một số trình xem trước cũ có thể không tải được"
 }

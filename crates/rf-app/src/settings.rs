@@ -646,6 +646,8 @@ pub struct Settings {
     /// The file's details under its preview (type, size, dates, location, the hash button). Asked for on the rustyfiles Discord: "Hope
     /// the Properties can have an option to hide".
     pub preview_details: bool,
+    /// Allow preview handlers that fail out-of-process `prevhost.exe` activation to fall back to in-process COM loading.
+    pub preview_inproc_fallback: bool,
     pub renderer: RendererPref,
     pub restore_session: bool,
     /// Last session's tab locations ("" = Home).
@@ -1333,6 +1335,7 @@ impl Default for Settings {
             theme_folder: String::new(),
             tab_terminal_button: true,
             preview_details: true,
+            preview_inproc_fallback: true,
             type_to_filter: false,
             type_to_search: false,
             double_click_up: true,
@@ -1814,6 +1817,7 @@ impl Settings {
         rf_win::openrules::set(self.open_rules.clone());
         rf_win::shell::set_terminal(&self.terminal_path);
         rf_win::git_program::set(&self.git_path);
+        rf_win::preview_host::set_allow_inproc_fallback(self.preview_inproc_fallback);
         rf_win::drives::set_hidden(rf_win::drives::mask_of_letters(&self.hidden_drives));
         // (a text that is no colour is no colour: Windows' accent)
         rf_win::accent::set_override(rf_win::accent::parse_hex(&self.accent_color));
