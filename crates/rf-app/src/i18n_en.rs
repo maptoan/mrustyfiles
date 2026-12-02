@@ -691,6 +691,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Bu dosyaları atla", "Skip these files"),
     ("Hedefteki olduğu gibi kalır", "The existing one stays as it is"),
     ("Hedeftekiler olduğu gibi kalır", "The existing ones stay as they are"),
+    ("Hedef kaynağın içinde olamaz", "The destination cannot be inside the source"),
     ("Gelen dosya \"(2)\" gibi yeni bir adla eklenir", "The incoming file is added under a new name like \"(2)\""),
     ("Gelenler \"(2)\" gibi yeni adlarla eklenir", "The incoming files are added under new names like \"(2)\""),
     ("Her dosya için seç…", "Choose for each file…"),

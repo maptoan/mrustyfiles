@@ -143,16 +143,18 @@ pub fn extract(
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
+    let budget = crate::Budget::new(opts.max_bytes);
     if let Ok(mut udf) = open_udf(path) {
-        return extract_fs(&mut udf, dest, &crate::Only::new(&opts.only), progress, cancelled);
+        return extract_fs(&mut udf, dest, &crate::Only::new(&opts.only), budget, progress, cancelled);
     }
-    extract_fs(&mut open_iso(path)?, dest, &crate::Only::new(&opts.only), progress, cancelled)
+    extract_fs(&mut open_iso(path)?, dest, &crate::Only::new(&opts.only), budget, progress, cancelled)
 }
 
 fn extract_fs<F: FileSystem>(
     fs: &mut F,
     dest: &Path,
     only: &crate::Only,
+    budget: crate::Budget,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -162,7 +164,7 @@ fn extract_fs<F: FileSystem>(
         sanitize(&n.path)?;
         total += n.size;
     }
-    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(only.clone());
+    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(only.clone()).budget(budget);
     for n in &nodes {
         let Some(rel) = sanitize(&n.path)? else { continue };
         if n.is_dir {

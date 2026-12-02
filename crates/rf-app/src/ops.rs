@@ -194,16 +194,17 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         (t.on_progress)(total, i as u32, Some(name.clone()));
         let mut dest = dir.join(&name);
-        let (stem, ext) = match name.rfind('.') {
-            Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
-            _ => (name.clone(), String::new()),
-        };
-        let mut n = 2;
-        while dest.exists() {
-            dest = dir.join(format!("{stem} ({n}){ext}"));
-            n += 1;
+        let mut n = 2u32;
+        loop {
+            match rf_win::fileops::rename_no_replace(f, &dest) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n <= 10_000 => {
+                    dest = dir.join(rf_core::organize::numbered_name(&name, n));
+                    n += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        std::fs::rename(f, &dest)?;
         rec.moves.push((f.clone(), dest));
     }
     // deepest first: a folder is empty once its children are gone
@@ -235,7 +236,7 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
         if let Some(parent) = old.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::rename(new, old).is_err() {
+        if rf_win::fileops::rename_no_replace(new, old).is_err() {
             failed += 1;
         }
     }
@@ -247,7 +248,7 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
 pub(crate) fn reflatten(rec: &Flattened) -> anyhow::Result<bool> {
     let mut failed = 0usize;
     for (old, new) in &rec.moves {
-        if new.exists() || !old.exists() || std::fs::rename(old, new).is_err() {
+        if !old.exists() || rf_win::fileops::rename_no_replace(old, new).is_err() {
             failed += 1;
         }
     }
@@ -780,42 +781,71 @@ impl FolderView {
             );
             return;
         }
-        // A WSL drive or a network share has no Recycle Bin: Delete there is a permanent delete, asked with our own question (Windows'
-        // engine would ask its own "permanently delete?" instead: two different dialogs for the same thing, Discord 2026-11-23)
-        let permanent = permanent || rf_win::localized::is_network(&paths[0]) || !cx.global::<crate::settings::Settings>().delete_to_bin;
-        let ask = match cx.global::<crate::settings::Settings>().confirm_delete {
-            DeletePref::Always => true,
-            DeletePref::PermanentOnly => permanent,
-            DeletePref::Never => false,
-        };
-        if !ask {
-            crate::status_center::delete(cx, paths, permanent);
-            return;
+        // Compute permanent per path: any network share or WSL path has no Recycle Bin and must
+        // be permanently deleted with confirmation, never batched into Recycle Bin.
+        let delete_to_bin = cx.global::<crate::settings::Settings>().delete_to_bin;
+        let confirm_pref = cx.global::<crate::settings::Settings>().confirm_delete;
+        let mut perm_paths = Vec::new();
+        let mut bin_paths = Vec::new();
+        for p in paths {
+            if permanent || !delete_to_bin || rf_win::localized::is_network(&p) || rf_win::fastcopy::on_wsl(&p) {
+                perm_paths.push(p);
+            } else {
+                bin_paths.push(p);
+            }
         }
-        let what = if paths.len() == 1 {
-            format!("\"{}\"", rf_core::history::display_name(&paths[0]))
-        } else {
-            crate::i18n::items(paths.len())
+        let run_group = |group: Vec<PathBuf>, perm: bool, window: &mut Window, cx: &mut Context<Self>| {
+            if group.is_empty() {
+                return;
+            }
+            let ask = match confirm_pref {
+                DeletePref::Always => true,
+                DeletePref::PermanentOnly => perm,
+                DeletePref::Never => false,
+            };
+            if !ask {
+                crate::status_center::delete(cx, group, perm);
+                return;
+            }
+            let what = if group.len() == 1 {
+                format!("\"{}\"", rf_core::history::display_name(&group[0]))
+            } else {
+                crate::i18n::items(group.len())
+            };
+            let (title, msg) = if perm {
+                (t!("Kalıcı olarak silinsin mi?"), format!("{what} {}", t!("geri alınamayacak şekilde silinecek.")))
+            } else {
+                (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
+            };
+            crate::prompt::show(
+                title,
+                Some(msg),
+                None,
+                vec![
+                    crate::prompt::Button::new(t!("Sil"), if perm { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
+                        crate::status_center::delete(cx, group.clone(), perm);
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
         };
-        let (title, msg) = if permanent {
-            (t!("Kalıcı olarak silinsin mi?"), format!("{what} {}", t!("geri alınamayacak şekilde silinecek.")))
+        if !bin_paths.is_empty() && !perm_paths.is_empty() {
+            // Mixed batch: recycle local paths per preference, and prompt for permanent network/WSL paths.
+            if !matches!(confirm_pref, DeletePref::Always) {
+                crate::status_center::delete(cx, bin_paths, false);
+                run_group(perm_paths, true, window, cx);
+            } else {
+                run_group(bin_paths, false, window, cx);
+                run_group(perm_paths, true, window, cx);
+            }
+        } else if !perm_paths.is_empty() {
+            run_group(perm_paths, true, window, cx);
         } else {
-            (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
-        };
-        crate::prompt::show(
-            title,
-            Some(msg),
-            None,
-            vec![
-                crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
-                    crate::status_center::delete(cx, paths.clone(), permanent);
-                    Ok(())
-                }),
-                crate::prompt::Button::cancel(),
-            ],
-            window,
-            cx,
-        );
+            run_group(bin_paths, false, window, cx);
+        }
     }
 
     pub fn create_new(&mut self, folder: bool, cx: &mut Context<Self>) {

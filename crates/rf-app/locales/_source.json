@@ -14619,5 +14619,29 @@
   "key": "en:Trust this repository?",
   "tr": "Bu depoya güvenilsin mi?",
   "en": "Trust this repository?"
+ },
+ {
+  "id": "33b9c22d",
+  "key": "en:Not enough free space",
+  "tr": "Yetersiz disk alanı",
+  "en": "Not enough free space"
+ },
+ {
+  "id": "e661dd29",
+  "key": "en:The destination drive may not have enough free space. Continue extracting anyway?",
+  "tr": "Hedef sürücüde yeterli boş alan olmayabilir. Yine de çıkarmaya devam edilsin mi?",
+  "en": "The destination drive may not have enough free space. Continue extracting anyway?"
+ },
+ {
+  "id": "d92ac0fa",
+  "key": "en:Extract anyway",
+  "tr": "Yine de çıkar",
+  "en": "Extract anyway"
+ },
+ {
+  "id": "105f82a6",
+  "key": "Hedef kaynağın içinde olamaz",
+  "tr": "Hedef kaynağın içinde olamaz",
+  "en": "The destination cannot be inside the source"
  }
 ]
