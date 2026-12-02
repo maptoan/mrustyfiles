@@ -29,8 +29,33 @@ pub struct HttpOptions {
     pub TimeoutMilliseconds: u64,
 }
 
+/// Default HTTP timeout (60s) applied when HttpOptions does not specify one.
+const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+
+/// Margin (1 MiB) added to expected asset.Size for the download byte ceiling.
+pub const DOWNLOAD_SIZE_MARGIN_BYTES: u64 = 1024 * 1024;
+
+/// Computes the maximum bytes allowed when downloading an asset of `expected_size` bytes.
+pub fn download_byte_cap(expected_size: u64) -> u64 {
+    expected_size.saturating_add(DOWNLOAD_SIZE_MARGIN_BYTES)
+}
+
 /// Downloads a file from a URL and writes it to a file while reporting progress from 0-100.
-pub fn download_url_to_file<A, S: AsRef<Path>>(url: &str, file_path: S, options: Option<&HttpOptions>, mut progress: A) -> Result<(), Error>
+pub fn download_url_to_file<A, S: AsRef<Path>>(url: &str, file_path: S, options: Option<&HttpOptions>, progress: A) -> Result<(), Error>
+where
+    A: FnMut(i16),
+{
+    download_url_to_file_capped(url, file_path, options, None, progress)
+}
+
+/// Downloads a file from a URL with an optional maximum byte cap (`max_bytes`).
+pub fn download_url_to_file_capped<A, S: AsRef<Path>>(
+    url: &str,
+    file_path: S,
+    options: Option<&HttpOptions>,
+    max_bytes: Option<u64>,
+    mut progress: A,
+) -> Result<(), Error>
 where
     A: FnMut(i16),
 {
@@ -49,6 +74,11 @@ where
         .get("Content-Length")
         .and_then(|s| s.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
+    if let (Some(cap), Some(total)) = (max_bytes, total_size) {
+        if total > cap {
+            return Err(Error::SizeInvalid(file_path.to_path_buf(), cap, total));
+        }
+    }
     let mut file = misc::retry_io(|| File::create(file_path))?;
 
     const CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2MB
@@ -63,8 +93,16 @@ where
         if size == 0 {
             break; // End of stream
         }
+        let next_downloaded = downloaded.saturating_add(size as u64);
+        if let Some(cap) = max_bytes {
+            if next_downloaded > cap {
+                drop(file);
+                let _ = std::fs::remove_file(file_path);
+                return Err(Error::SizeInvalid(file_path.to_path_buf(), cap, next_downloaded));
+            }
+        }
         file.write_all(&buffer[..size])?;
-        downloaded += size as u64;
+        downloaded = next_downloaded;
 
         if let Some(total) = total_size {
             // floor to nearest 5% to reduce message spam
@@ -100,10 +138,8 @@ fn get_download_agent(options: Option<&HttpOptions>) -> Result<ureq::Agent, Erro
     // updates work behind a proxy, a filter or a company network that adds its own root certificate (rustyfiles issue 121).
     let mut config = ureq::Agent::config_builder()
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build());
-    let timeout_ms = options.map(|o| o.TimeoutMilliseconds).unwrap_or(0);
-    if timeout_ms > 0 {
-        config = config.timeout_global(Some(Duration::from_millis(timeout_ms)));
-    }
+    let timeout_ms = options.map(|o| o.TimeoutMilliseconds).filter(|&ms| ms > 0).unwrap_or(DEFAULT_TIMEOUT_MS);
+    config = config.timeout_global(Some(Duration::from_millis(timeout_ms)));
     Ok(config.build().into())
 }
 
@@ -205,4 +241,53 @@ fn test_successful_download() {
     // Verify that the downloaded file has the expected size
     let metadata = tmpfile.path().metadata().unwrap();
     assert_eq!(metadata.len(), 10240, "Downloaded file size should match the expected content size");
+}
+
+#[test]
+fn test_download_byte_cap() {
+    assert_eq!(download_byte_cap(0), 1024 * 1024);
+    assert_eq!(download_byte_cap(500), 500 + 1024 * 1024);
+    assert_eq!(download_byte_cap(u64::MAX), u64::MAX);
+}
+
+#[test]
+fn test_download_rejects_oversized_stream() {
+    use std::io::Read;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 4096];
+            let mut read_len = 0usize;
+            while read_len < req_buf.len() {
+                match stream.read(&mut req_buf[read_len..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        read_len += n;
+                        if req_buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n";
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.write_all(&vec![0u8; 4096]);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 256];
+            while let Ok(n) = stream.read(&mut drain) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    });
+
+    let tmpfile = tempfile::NamedTempFile::new().unwrap();
+    let res = download_url_to_file_capped(&format!("http://{}", addr), tmpfile.path(), None, Some(1024), |_| {});
+    assert!(matches!(res, Err(Error::SizeInvalid(..))));
 }

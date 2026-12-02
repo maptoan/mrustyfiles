@@ -194,12 +194,55 @@ pub fn run() {
 
 /// Starts a copy of this exe showing the window (the installed exe is about to be replaced).
 /// None when it could not be started: the update then shows Velopack's own progress box.
+fn next_random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.finish()
+}
+
+fn create_unique_splash_dir(base: &std::path::Path) -> Option<std::path::PathBuf> {
+    for _ in 0..16 {
+        let dir = base.join(format!("rustyfiles-update-{:016x}", next_random_u64()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Some(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn sha256_file(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
 pub fn launch() -> Option<std::process::Child> {
     let me = std::env::current_exe().ok()?;
-    let dir = std::env::temp_dir().join("rustyfiles-update");
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = create_unique_splash_dir(&std::env::temp_dir())?;
     let copy = dir.join("rustyfiles-update.exe");
-    std::fs::copy(&me, &copy).ok()?;
+    if std::fs::copy(&me, &copy).is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
+    let ok = sha256_file(&me).ok().zip(sha256_file(&copy).ok()).is_some_and(|(a, b)| a == b);
+    if !ok {
+        let _ = std::fs::remove_file(&copy);
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
     // The copy's working directory is the temporary folder, said here and not inherited: a copy that stood in the installed folder
     // kept the updater from renaming it, and the update gave up after ten tries (`rf_win::ownfolder` has the whole story; the
     // versions 0.7.0-beta.1 to 0.7.3 did exactly that whenever the program had been started from its shortcut).
@@ -233,5 +276,16 @@ mod tests {
         assert_eq!((f.buffer().width(), f.buffer().height()), (1040, 600));
         let ms = std::time::Duration::from(f.delay()).as_millis();
         assert!((25..=40).contains(&ms), "{ms} ms a frame");
+    }
+
+    #[test]
+    fn splash_dir_uses_random_unique_names() {
+        let base = std::env::temp_dir().join(format!("rf-splash-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let d1 = super::create_unique_splash_dir(&base).unwrap();
+        let d2 = super::create_unique_splash_dir(&base).unwrap();
+        assert_ne!(d1, d2);
+        assert!(d1.exists() && d2.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

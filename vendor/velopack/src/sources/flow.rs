@@ -100,7 +100,7 @@ impl UpdateSource for VelopackFlowSource {
 
         let download_url = format!("{}v1.0/download/{}", self.base_uri, release_id);
         info!("Downloading '{}' from '{}'.", asset.FileName, download_url);
-        download::download_url_to_file(&download_url, local_file, None, move |p| {
+        download::download_url_to_file_capped(&download_url, local_file, None, Some(crate::download::download_byte_cap(asset.Size)), move |p| {
             if let Some(progress_sender) = &progress_sender {
                 let _ = progress_sender.send(p);
             }

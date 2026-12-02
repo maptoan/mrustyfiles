@@ -22,7 +22,7 @@ rf-win.workspace = true
 # the Open/Save dialog request types (the DLL itself is a separate build output)
 rf-dialog = { path = "../rf-dialog" }
 # installer and auto-update (GitHub Releases)
-velopack = "=1.2.161"
+velopack = { version = "=1.2.161", features = ["public-utils"] }
 rf-archive.workspace = true
 rf-nearby.workspace = true
 rf-player.workspace = true

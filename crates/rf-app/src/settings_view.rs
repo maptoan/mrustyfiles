@@ -4096,10 +4096,23 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };
     let control = match state {
-        State::NotInstalled => button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(RELEASES_URL)),
+        State::NotInstalled => button("upd-web", p, t!("Sürümler sayfası"), |_, _| {
+            open_url(if crate::installer::signing_channel_enabled() { RELEASES_URL } else { FORK_RELEASES_URL });
+        }),
         State::Ready(_) => button("upd-restart", p, t!("Yeniden başlat ve güncelle"), |_, _| {
             std::thread::spawn(crate::installer::restart_to_update);
         }),
+        // Unsigned channel: never download/apply via Velopack in-app; open fork releases page instead. // FORK-ONLY
+        State::Available(_) if !crate::installer::signing_channel_enabled() => h_flex()
+            .gap_2()
+            .child(button("upd-again", p, t!("Yeniden denetle"), |window, cx| {
+                check_updates_now(cx);
+                window.refresh();
+            }))
+            .child(button("upd-web", p, crate::i18n::tx("Sürüm sayfasını aç", "Open releases page"), |_, _| {
+                open_url(FORK_RELEASES_URL);
+            }))
+            .into_any_element(),
         // (found while "Download updates automatically" is off: downloaded only when asked). Looking again stays possible: a newer
         // release may have come out since (discussion 675: the card kept offering 1.0.5 while 1.0.6 was out)
         State::Available(_) => h_flex()
@@ -4210,6 +4223,7 @@ const SITE_URL: &str = "https://rustyfiles.com";
 const DISCORD_URL: &str = "https://discord.gg/K2banZ36zJ";
 const ISSUES_URL: &str = "https://github.com/gelenmedya/rustyfiles/issues/new";
 const RELEASES_URL: &str = "https://github.com/gelenmedya/rustyfiles/releases";
+const FORK_RELEASES_URL: &str = "https://github.com/maptoan/mrustyfiles/releases"; // FORK-ONLY
 
 fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let ver = crate::installer::version_full();
