@@ -1,23 +1,41 @@
 name: PoC build
 
-# Fork-only workflow (maptoan/mrustyfiles): builds the x64 portable binaries for the
-# Windows Sandbox PoC round and uploads them as an artifact. Also runs the test suite
-# so the run log shows whether the tests are green at the audited commit.
+# Fork-only workflow (maptoan/mrustyfiles): test gate for the security fix pack
+# branches plus the x64 portable artifact build for Windows Sandbox rounds.
+# [FORK-ONLY] CI infrastructure for fix/* work orders; F11 will fold this into
+# ci.yml with pinned actions/toolchain.
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - poc-build
+      - 'fix/**'
 
 jobs:
   test:
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Toolchain version
+        run: rustc --version
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Toolchain version
+        run: rustc --version
+      - name: Test (platform-independent crates)
+        run: cargo test -p rf-core -p rf-archive -p rf-nearby -p rustdecoder --locked
 
   build-x64:
+    if: github.ref == 'refs/heads/poc-build' || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,7 +44,7 @@ jobs:
       - name: Release build (x64)
         run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard
       - uses: actions/upload-artifact@v4
-        with:
+      with:
           name: rustyfiles-poc-x64
           path: |
             target/release/rustyfiles.exe
