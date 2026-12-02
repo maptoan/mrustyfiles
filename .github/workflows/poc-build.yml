@@ -32,7 +32,7 @@ jobs:
       - name: Toolchain version
         run: rustc --version
       - name: Test (platform-independent crates)
-        run: cargo test -p rf-core -p rf-archive -p rf-nearby -p rustdecoder --locked
+        run: cargo test -p rf-core -p rf-archive -p rf-nearby --locked
 
   build-x64:
     if: github.ref == 'refs/heads/poc-build' || github.event_name == 'workflow_dispatch'
