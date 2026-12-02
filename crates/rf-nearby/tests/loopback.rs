@@ -359,9 +359,23 @@ fn pairing_semaphore_one_at_a_time_and_ip_cooldown() {
     assert_eq!(peer_on_c, a.nearby.id());
     let Ev::Code(..) = next(&a.events) else { panic!("A did not show code") };
 
+    let expect_declined_soon = |rx: &Receiver<Ev>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_code = false;
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let ev = rx.recv_timeout(rem).expect("pairing was not declined promptly");
+            match ev {
+                Ev::Code(..) if !saw_code => saw_code = true,
+                Ev::Paired(_, false) => return,
+                other => panic!("unexpected event while expecting decline: {other:?}"),
+            }
+        }
+    };
+
     // While A is waiting, B tries to pair with C -> declined immediately by global pairing semaphore = 1
     b.nearby.pair_with_address(addr(&c), c.nearby.id()).unwrap();
-    assert!(matches!(next(&b.events), Ev::Paired(_, false)));
+    expect_declined_soon(&b.events);
     assert!(c.events.recv_timeout(Duration::from_millis(300)).is_err(), "C was bothered by a second pairing");
 
     // C rejects A -> A's source IP enters cooldown
@@ -372,6 +386,6 @@ fn pairing_semaphore_one_at_a_time_and_ip_cooldown() {
 
     // Immediate retry from A (same IP) is rejected by cooldown without bothering C
     a.nearby.pair_with_address(addr(&c), c.nearby.id()).unwrap();
-    assert!(matches!(next(&a.events), Ev::Paired(_, false)));
+    expect_declined_soon(&a.events);
     assert!(c.events.recv_timeout(Duration::from_millis(300)).is_err(), "C was bothered during IP cooldown");
 }

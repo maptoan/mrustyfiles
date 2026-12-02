@@ -1050,7 +1050,14 @@ async fn pair(
         return Ok(());
     };
     inner.listener.pairing_code(peer_id.to_string(), code);
-    let mine = match tokio::time::timeout(DECISION, rx).await {
+    let decision = tokio::select! {
+        res = tokio::time::timeout(DECISION, rx) => res,
+        _ = conn.closed() => {
+            inner.end_pairing(peer_id, ticket);
+            return Err(anyhow!("the other device ended the pairing"));
+        }
+    };
+    let mine = match decision {
         Ok(Ok(yes)) => yes,
         // another pairing with the device took this one's place: it asks the user now
         Ok(Err(_)) => {
