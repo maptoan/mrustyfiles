@@ -1325,6 +1325,7 @@ mod com {
         #[implement(IFileDialogEvents)]
         struct WpfLike {
             got: std::rc::Rc<RefCell<Option<(isize, String)>>>,
+            overwrite: FDE_OVERWRITE_RESPONSE,
         }
 
         #[allow(non_snake_case)]
@@ -1352,7 +1353,7 @@ mod com {
                 Ok(())
             }
             fn OnOverwrite(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_OVERWRITE_RESPONSE> {
-                Ok(FDEOR_DEFAULT)
+                Ok(self.overwrite)
             }
         }
 
@@ -1418,7 +1419,7 @@ mod com {
             }
             let dialog: IFileSaveDialog = Dialog::new(true).unwrap().into();
             let got = std::rc::Rc::new(RefCell::new(None));
-            let sink: IFileDialogEvents = WpfLike { got: got.clone() }.into();
+            let sink: IFileDialogEvents = WpfLike { got: got.clone(), overwrite: FDEOR_DEFAULT }.into();
             unsafe {
                 dialog.Advise(&sink).unwrap();
                 dialog.SetFileName(w!("default name.mp4")).unwrap();
@@ -1533,6 +1534,92 @@ mod com {
             CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked.clone()], filter_index: 1, windows: false }));
             unsafe { dialog.Show(None).unwrap() };
             assert_eq!(got.borrow().as_deref(), Some(picked.as_str()));
+        }
+
+        #[test]
+        fn on_overwrite_refuse_cancels_show_and_leaves_target_intact() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let temp = std::env::temp_dir();
+            let temp = temp.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(temp);
+            let target = temp.join("rf-dialog-overwrite-refuse.txt");
+            std::fs::write(&target, b"original").unwrap();
+            let picked = target.to_string_lossy().into_owned();
+            let dialog: IFileSaveDialog = Dialog::new(true).unwrap().into();
+            let got = std::rc::Rc::new(RefCell::new(None));
+            let sink: IFileDialogEvents = WpfLike { got, overwrite: FDEOR_REFUSE }.into();
+            unsafe { dialog.Advise(&sink).unwrap() };
+            CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked], filter_index: 1, windows: false }));
+            let err = unsafe { dialog.Show(None) }.unwrap_err();
+            assert_eq!(err.code(), ERROR_CANCELLED.to_hresult());
+            assert!(unsafe { dialog.GetResult() }.is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+            let _ = std::fs::remove_file(&target);
+        }
+
+        #[test]
+        fn on_overwrite_accept_returns_ok_and_target() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let temp = std::env::temp_dir();
+            let temp = temp.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(temp);
+            let target = temp.join("rf-dialog-overwrite-accept.txt");
+            std::fs::write(&target, b"original").unwrap();
+            let picked = target.to_string_lossy().into_owned();
+            let dialog: IFileSaveDialog = Dialog::new(true).unwrap().into();
+            let got = std::rc::Rc::new(RefCell::new(None));
+            let sink: IFileDialogEvents = WpfLike { got, overwrite: FDEOR_ACCEPT }.into();
+            unsafe { dialog.Advise(&sink).unwrap() };
+            CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked.clone()], filter_index: 1, windows: false }));
+            unsafe { dialog.Show(None).unwrap() };
+            let result = unsafe { dialog.GetResult().unwrap().GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).unwrap().to_string().unwrap() };
+            assert_eq!(result, picked);
+            let _ = std::fs::remove_file(&target);
+        }
+
+        #[test]
+        fn on_overwrite_default_uses_prompt_yes_and_no() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let temp = std::env::temp_dir();
+            let temp = temp.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(temp);
+            let target = temp.join("rf-dialog-overwrite-default.txt");
+            std::fs::write(&target, b"original").unwrap();
+            let picked = target.to_string_lossy().into_owned();
+            let dialog: IFileSaveDialog = Dialog::new(true).unwrap().into();
+            let got = std::rc::Rc::new(RefCell::new(None));
+            let sink: IFileDialogEvents = WpfLike { got, overwrite: FDEOR_DEFAULT }.into();
+            unsafe { dialog.Advise(&sink).unwrap() };
+
+            CANNED_OVERWRITE.with(|c| c.set(Some(true)));
+            CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked.clone()], filter_index: 1, windows: false }));
+            unsafe { dialog.Show(None).unwrap() };
+            let result = unsafe { dialog.GetResult().unwrap().GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).unwrap().to_string().unwrap() };
+            assert_eq!(result, picked);
+
+            CANNED_OVERWRITE.with(|c| c.set(Some(false)));
+            CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked], filter_index: 1, windows: false }));
+            let err = unsafe { dialog.Show(None) }.unwrap_err();
+            assert_eq!(err.code(), ERROR_CANCELLED.to_hresult());
+            assert!(unsafe { dialog.GetResult() }.is_err());
+
+            let _ = std::fs::remove_file(&target);
+        }
+
+        #[test]
+        fn request_overwrite_prompt_respects_sinks() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let d = Dialog::new(true).unwrap();
+            d.st.borrow_mut().options = FOS_OVERWRITEPROMPT;
+            assert!(d.request(HWND::default()).overwrite_prompt);
+            let sink: IFileDialogEvents = WpfLike { got: std::rc::Rc::new(RefCell::new(None)), overwrite: FDEOR_DEFAULT }.into();
+            d.st.borrow_mut().sinks.push((1, sink));
+            assert!(!d.request(HWND::default()).overwrite_prompt);
         }
     }
 
