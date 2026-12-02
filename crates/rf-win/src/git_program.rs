@@ -12,15 +12,12 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// What runs when no program is chosen: looked for on the PATH.
-const AUTOMATIC: &str = "git";
 
 /// What was seen is taken as it is for this long before the interface has it looked at again.
 const FRESH: Duration = Duration::from_secs(15);
@@ -29,6 +26,11 @@ const FRESH: Duration = Duration::from_secs(15);
 const LONGEST: Duration = Duration::from_secs(30);
 
 static CHOSEN: Mutex<String> = Mutex::new(String::new());
+
+type AutoCacheEntry = (Instant, Option<PathBuf>, Option<(SystemTime, u64)>);
+
+/// Cached result of resolving `git.exe` on `PATH` when no program is chosen.
+static RESOLVED_AUTO: Mutex<Option<AutoCacheEntry>> = Mutex::new(None);
 
 /// Sets the program Git commands run: a path or a name, or empty for `git` from the PATH.
 pub fn set(program: &str) {
@@ -44,16 +46,126 @@ pub(crate) fn is_chosen() -> bool {
     !chosen().is_empty()
 }
 
+fn windows_apps_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join(r"Microsoft\WindowsApps"))
+}
+
+fn is_windows_apps_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("windowsapps"))
+}
+
+/// When `cmd\git.exe` is found, prefers sibling `..\mingw64\bin\git.exe` if it exists.
+fn prefer_mingw64(path: PathBuf) -> PathBuf {
+    let is_git_exe = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("git.exe"));
+    if !is_git_exe {
+        return path;
+    }
+    let Some(cmd_dir) = path.parent() else {
+        return path;
+    };
+    let is_cmd_dir = cmd_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("cmd"));
+    if !is_cmd_dir {
+        return path;
+    }
+    if let Some(root) = cmd_dir.parent() {
+        let mingw64 = root.join("mingw64").join("bin").join("git.exe");
+        if crate::sysprog::is_program_file(&mingw64) {
+            return mingw64;
+        }
+    }
+    path
+}
+
+fn resolve_on_path_for(names: &[&str]) -> Option<PathBuf> {
+    let win_apps = windows_apps_dir();
+    let excluded: Vec<&Path> = win_apps.as_deref().into_iter().collect();
+    crate::sysprog::resolve_on_path_excluding(names, &excluded)
+}
+
+#[cfg(test)]
+fn resolve_git_from_dirs(raw_dirs: &[&str], excluded: &[&Path]) -> Option<PathBuf> {
+    for dir in crate::sysprog::filter_dirs_excluding(raw_dirs, excluded) {
+        if is_windows_apps_dir(&dir) {
+            continue;
+        }
+        let cand = dir.join("git.exe");
+        if crate::sysprog::is_program_file(&cand) {
+            return Some(prefer_mingw64(cand));
+        }
+    }
+    None
+}
+
+fn resolve_auto_uncached() -> Option<PathBuf> {
+    let found = resolve_on_path_for(&["git.exe"])?;
+    if found.parent().is_some_and(is_windows_apps_dir) {
+        return None;
+    }
+    Some(prefer_mingw64(found))
+}
+
+fn resolve_auto() -> Option<PathBuf> {
+    {
+        let guard = RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, maybe_path, saved_stamp)) = guard.as_ref() {
+            if at.elapsed() < FRESH {
+                match maybe_path {
+                    Some(path) => {
+                        let current = stamp_path(path);
+                        if current.is_some() && current == *saved_stamp {
+                            return Some(path.clone());
+                        }
+                    }
+                    None => return None,
+                }
+            }
+        }
+    }
+    let resolved = resolve_auto_uncached();
+    let new_stamp = resolved.as_deref().and_then(stamp_path);
+    *RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), resolved.clone(), new_stamp));
+    resolved
+}
+
+fn clear_auto_cache() -> Option<PathBuf> {
+    let mut guard = RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner());
+    let old = guard.as_ref().and_then(|(_, p, _)| p.clone());
+    *guard = None;
+    old
+}
+
+fn resolve_bare_name(name: &str) -> Option<PathBuf> {
+    if name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe") {
+        return resolve_auto();
+    }
+    if Path::new(name).extension().is_some() {
+        resolve_on_path_for(&[name])
+    } else {
+        let with_exe = format!("{name}.exe");
+        resolve_on_path_for(&[with_exe.as_str(), name])
+    }
+}
+
 /// A command that runs Git, with nothing but the program set. Run it after [`check`].
 pub(crate) fn command() -> Command {
-    let program = chosen();
-    if program.is_empty() {
-        return Command::new(AUTOMATIC);
-    }
+    let chosen_setting = chosen();
+    let Some(program) = named(&chosen_setting) else {
+        return Command::new("");
+    };
     let mut c = Command::new(program);
-    // (the variables `git::git_cmd` sets reach a Git inside WSL only when they are named here; without them it may wait for a
-    // password in a console nobody sees)
-    c.env("WSLENV", shared_with_wsl(std::env::var("WSLENV").ok().as_deref()));
+    if !chosen_setting.is_empty() {
+        // (the variables `git::git_cmd` sets reach a Git inside WSL only when they are named here; without them it may wait for a
+        // password in a console nobody sees)
+        c.env("WSLENV", shared_with_wsl(std::env::var("WSLENV").ok().as_deref()));
+    }
     c
 }
 
@@ -77,7 +189,7 @@ struct Seen {
     version: Option<String>,
     /// It was started and did not answer. Not tried again by itself: what does not end may be a program with a window.
     hung: bool,
-    /// Git for Windows' own program, which takes its arguments as they are.
+    /// Git for Windows's own program, which takes its arguments as they are.
     native: bool,
     /// The file as it was then.
     stamp: Option<(SystemTime, u64)>,
@@ -89,16 +201,33 @@ fn seen() -> MutexGuard<'static, HashMap<String, Seen>> {
     SEEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The program a setting's text names.
-fn named(setting: &str) -> &str {
+/// The resolved absolute path for the program a setting's text names, or `None` if it cannot be resolved.
+fn named(setting: &str) -> Option<String> {
     let program = setting.trim().trim_matches('"');
-    if program.is_empty() { AUTOMATIC } else { program }
+    if program.is_empty() {
+        return resolve_auto().map(|p| p.to_string_lossy().into_owned());
+    }
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return Some(program.to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir)) {
+        return None;
+    }
+    if !program.contains('\\') && !program.contains('/') {
+        return resolve_bare_name(program).map(|p| p.to_string_lossy().into_owned());
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    Some(exe_dir.join(path).to_string_lossy().into_owned())
+}
+
+fn stamp_path(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = path.is_absolute().then(|| std::fs::metadata(path).ok())??;
+    Some((m.modified().ok()?, m.len()))
 }
 
 fn stamp(program: &str) -> Option<(SystemTime, u64)> {
-    let path = Path::new(program);
-    let m = path.is_absolute().then(|| std::fs::metadata(path).ok())??;
-    Some((m.modified().ok()?, m.len()))
+    stamp_path(Path::new(program))
 }
 
 /// The version out of what `git --version` prints ("git version 2.51.0.windows.1"; a shell's greeting may stand before it).
@@ -106,7 +235,7 @@ fn version_in(text: &str) -> Option<String> {
     text.lines().find_map(|l| l.trim().strip_prefix("git version ")?.split_whitespace().next().map(str::to_string))
 }
 
-/// Git for Windows' own program, by its version resource. (Not by the version it answers with: wslgit can pass that question on to
+/// Git for Windows's own program, by its version resource. (Not by the version it answers with: wslgit can pass that question on to
 /// a Windows Git and still give other commands to a shell.)
 fn is_native(program: &str) -> bool {
     let path = Path::new(program);
@@ -167,7 +296,33 @@ fn known(program: &str) -> Seen {
 /// The version of the program `setting` names, as last seen (`None`: not looked at yet; `Some(None)`: no Git there), and whether
 /// that is recent enough to leave it.
 pub fn peek(setting: &str) -> (Option<Option<String>>, bool) {
-    match seen().get(named(setting)) {
+    if setting.trim().trim_matches('"').is_empty() {
+        let guard = RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner());
+        let cached_path = match guard.as_ref() {
+            Some((at, None, _)) if at.elapsed() < FRESH => return (Some(None), true),
+            Some((at, Some(path), saved_stamp)) if at.elapsed() < FRESH => {
+                let current = stamp_path(path);
+                if current.is_some() && current == *saved_stamp {
+                    Some(path.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        drop(guard);
+        return match cached_path {
+            Some(program) => match seen().get(&program) {
+                Some(s) => (Some(s.version.clone()), s.hung || s.at.elapsed() < FRESH),
+                None => (None, false),
+            },
+            None => (None, false),
+        };
+    }
+    let Some(program) = named(setting) else {
+        return (Some(None), true);
+    };
+    match seen().get(&program) {
         Some(s) => (Some(s.version.clone()), s.hung || s.at.elapsed() < FRESH),
         None => (None, false),
     }
@@ -175,32 +330,58 @@ pub fn peek(setting: &str) -> (Option<Option<String>>, bool) {
 
 /// Looks at the program `setting` names; says whether its version is another than before. Blocking.
 pub fn refresh(setting: &str) -> bool {
-    let program = named(setting);
-    let before = seen().get(program).map(|s| s.version.clone());
-    before != Some(look(program).version)
+    let is_auto = setting.trim().trim_matches('"').is_empty();
+    let had_auto_none = if is_auto {
+        let guard = RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(guard.as_ref(), Some((_, None, _)))
+    } else {
+        false
+    };
+    if is_auto {
+        clear_auto_cache();
+    }
+    let Some(program) = named(setting) else {
+        return is_auto && !had_auto_none;
+    };
+    let before = seen().get(&program).map(|s| s.version.clone());
+    before != Some(look(&program).version)
 }
 
 /// Forgets what was seen of the program `setting` names (it was chosen again: one that did not answer gets another try).
 pub fn forget(setting: &str) {
-    seen().remove(named(setting));
+    if setting.trim().trim_matches('"').is_empty() {
+        if let Some(old_path) = clear_auto_cache() {
+            seen().remove(&old_path.to_string_lossy().into_owned());
+        }
+        return;
+    }
+    if let Some(program) = named(setting) {
+        seen().remove(&program);
+    }
 }
 
 // ---------------------------------------------------------------- what it may be given
 
-/// Whether the chosen program is something other than Git for Windows, so that a shell may stand between us and Git. Blocking.
+/// Whether the active Git program is something other than Git for Windows, so that a shell may stand between us and Git. Blocking.
+///
+/// Note: Scoop's shim (`~\scoop\shims\git.exe`) does not carry Git for Windows' `CompanyName` PE metadata, so it is treated as
+/// non-native (`refused()` applies). Scoop users should point `git_path` to the real `git.exe` in Settings.
 pub(crate) fn may_use_shell() -> bool {
-    let program = chosen();
-    !program.is_empty() && program != AUTOMATIC && !known(&program).native
+    let Some(program) = named(&chosen()) else {
+        return true;
+    };
+    !known(&program).native
 }
 
 /// To be asked before a [`command`] runs: an error when its program is not Git, or when an argument is not safe to give to it.
-/// Always fine for `git` from the PATH. Blocking.
+/// Blocking.
 pub(crate) fn check(c: &Command) -> io::Result<()> {
     let program = c.get_program().to_string_lossy();
-    if program == AUTOMATIC {
-        return Ok(());
+    if program.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "Git program not found"));
     }
-    let known = known(&program);
+    let resolved = named(&program).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Git program not found"))?;
+    let known = known(&resolved);
     if known.version.is_none() {
         return Err(io::ErrorKind::NotFound.into());
     }
@@ -264,6 +445,8 @@ fn is_plain_config(arg: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn refuses(args: &[&str]) -> Option<String> {
         refused(args.iter().map(OsStr::new))
@@ -346,9 +529,147 @@ mod tests {
     }
 
     #[test]
-    fn git_from_the_path_is_given_everything() {
-        let mut c = Command::new(AUTOMATIC);
-        c.args(["log", "--", "a;b", "remote"]);
-        assert!(check(&c).is_ok());
+    fn resolver_ignores_cwd_exe_dir_windows_apps_and_prefers_mingw64() {
+        let base = std::env::temp_dir().join(format!("rf-git-res-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cwd = std::env::current_dir().unwrap();
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let win_apps = base.join("WindowsApps");
+        let git_root = base.join("Git");
+        let cmd_dir = git_root.join("cmd");
+        let mingw_dir = git_root.join("mingw64").join("bin");
+
+        std::fs::create_dir_all(&win_apps).unwrap();
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::create_dir_all(&mingw_dir).unwrap();
+        std::fs::write(win_apps.join("git.exe"), b"stub").unwrap();
+        std::fs::write(cmd_dir.join("git.exe"), b"cmd").unwrap();
+        std::fs::write(mingw_dir.join("git.exe"), b"mingw64").unwrap();
+
+        let cwd_s = cwd.to_string_lossy().into_owned();
+        let exe_s = exe_dir.to_string_lossy().into_owned();
+        let win_apps_s = win_apps.to_string_lossy().into_owned();
+        let cmd_s = cmd_dir.to_string_lossy().into_owned();
+
+        let resolved = resolve_git_from_dirs(
+            &[".", r".\bin", &cwd_s, &exe_s, &win_apps_s, &cmd_s],
+            &[win_apps.as_path()],
+        )
+        .expect("should resolve mingw64 git.exe");
+        assert_eq!(resolved, std::fs::canonicalize(mingw_dir.join("git.exe")).unwrap());
+
+        // Without mingw64\bin\git.exe, falls back to cmd\git.exe.
+        std::fs::remove_file(mingw_dir.join("git.exe")).unwrap();
+        let fallback = resolve_git_from_dirs(&[&win_apps_s, &cmd_s], &[]).expect("should fall back to cmd git.exe");
+        assert_eq!(fallback, std::fs::canonicalize(cmd_dir.join("git.exe")).unwrap());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_refuses_shell_metachars_when_non_native_even_in_automatic_mode() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rf-git-nonnative-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fake_git = base.join("git.exe");
+        std::fs::write(&fake_git, b"not-a-pe-git").unwrap();
+        let fake_str = fake_git.to_string_lossy().into_owned();
+        let st = stamp_path(&fake_git);
+
+        // Simulate automatic mode resolving to a non-native git.exe (e.g., Scoop shim or wrapper).
+        set("");
+        *RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), Some(fake_git.clone()), st));
+        seen().insert(
+            fake_str.clone(),
+            Seen {
+                version: Some("2.45.0".to_string()),
+                hung: false,
+                native: false,
+                stamp: st,
+                at: Instant::now(),
+            },
+        );
+
+        assert!(may_use_shell());
+
+        let mut c1 = command();
+        c1.args(["log", "--", "a;calc"]);
+        assert_eq!(check(&c1).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        let mut c2 = command();
+        c2.args(["log", "--", "$(calc)"]);
+        assert_eq!(check(&c2).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+        forget("");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_cache_invalidates_on_stamp_change_forget_and_refresh() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("rf-git-ttl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fake_git = base.join("git.exe");
+        std::fs::write(&fake_git, b"v1").unwrap();
+        let fake_str = fake_git.to_string_lossy().into_owned();
+        let st = stamp_path(&fake_git);
+
+        set("");
+        *RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), Some(fake_git.clone()), st));
+        seen().insert(
+            fake_str.clone(),
+            Seen {
+                version: Some("2.40.0".to_string()),
+                hung: false,
+                native: false,
+                stamp: st,
+                at: Instant::now(),
+            },
+        );
+
+        assert_eq!(peek("").0.flatten().as_deref(), Some("2.40.0"));
+
+        // Changing file size invalidates stamp -> peek("") no longer treats cached entry as fresh.
+        std::fs::write(&fake_git, b"v2-longer").unwrap();
+        assert_eq!(peek(""), (None, false));
+
+        // forget("") clears both RESOLVED_AUTO and SEEN entry.
+        *RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), Some(fake_git.clone()), stamp_path(&fake_git)));
+        forget("");
+        assert!(RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(!seen().contains_key(&fake_str));
+
+        // refresh("") clears RESOLVED_AUTO before re-resolving.
+        *RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), Some(fake_git.clone()), stamp_path(&fake_git)));
+        let _ = refresh("");
+        // After refresh(""), RESOLVED_AUTO no longer points to the unlisted fake_git.
+        let after = RESOLVED_AUTO.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(_, p, _)| p.clone());
+        assert_ne!(after.as_ref(), Some(&fake_git));
+
+        forget("");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn real_git_pe_company_name_on_runner() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        forget("");
+        if let Some(resolved) = resolve_auto() {
+            let info = crate::pe::info(&resolved);
+            eprintln!("resolved git PE info for {}: company={:?}", resolved.display(), info.as_ref().and_then(|i| i.company.as_deref()));
+            assert!(info.is_some(), "expected PE info for {}", resolved.display());
+            if let Some(root) = resolved.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+                for rel in [r"cmd\git.exe", r"mingw64\bin\git.exe"] {
+                    let p = root.join(rel);
+                    if p.exists() {
+                        let pe = crate::pe::info(&p);
+                        eprintln!("sibling {} company={:?}", p.display(), pe.as_ref().and_then(|i| i.company.as_deref()));
+                    }
+                }
+            }
+        }
+        forget("");
     }
 }
