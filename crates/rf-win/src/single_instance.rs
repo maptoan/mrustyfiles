@@ -573,7 +573,7 @@ mod app_tests {
         use windows::core::PWSTR;
 
         let sd = crate::statepipe::current_user_only_sd().expect("sd");
-        let pipe_name = format!(r"\.\pipef-test-dacl-{}", std::process::id());
+        let pipe_name = format!(r"\\.\pipe\rf-test-dacl-{}", std::process::id());
         let pipe = create_pipe(&pipe_name, true, &sd).expect("first pipe");
         // FILE_FLAG_FIRST_PIPE_INSTANCE must reject a second first-instance handle on the same name.
         assert!(create_pipe(&pipe_name, true, &sd).is_none());
@@ -628,7 +628,7 @@ mod app_tests {
     #[test]
     fn read_pipe_times_out_when_client_stalls() {
         let sd = crate::statepipe::current_user_only_sd().expect("sd");
-        let pipe_name = format!(r"\.\pipef-test-timeout-{}", std::process::id());
+        let pipe_name = format!(r"\\.\pipe\rf-test-timeout-{}", std::process::id());
         let pipe = create_pipe(&pipe_name, true, &sd).expect("pipe");
         let w = wide(&pipe_name);
         let client = unsafe {
