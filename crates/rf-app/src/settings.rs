@@ -1154,6 +1154,16 @@ pub struct Settings {
     pub ferry_inbox: String,
     /// Files from a trusted device are taken without asking, into the folder above (on).
     pub ferry_auto_accept_trusted: bool,
+    /// Git repositories whose programs/hooks the user explicitly trusted, keyed by canonical root and inspect_hash.
+    #[serde(default)]
+    pub trusted_repos: Vec<TrustedRepo>,
+}
+
+/// A trusted Git repository entry (`root` + `hash` of inspected programs and hooks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedRepo {
+    pub root: String,
+    pub hash: String,
 }
 
 /// Settings -> General: closing the window's only tab.
@@ -1448,6 +1458,7 @@ impl Default for Settings {
             ferry_name: String::new(),
             ferry_inbox: String::new(),
             ferry_auto_accept_trusted: false,
+            trusted_repos: Vec::new(),
         }
     }
 }
@@ -1818,6 +1829,8 @@ impl Settings {
         rf_win::shell::set_terminal(&self.terminal_path);
         rf_win::git_program::set(&self.git_path);
         rf_win::preview_host::set_allow_inproc_fallback(self.preview_inproc_fallback);
+        let trusted: Vec<(String, String)> = self.trusted_repos.iter().map(|r| (r.root.clone(), r.hash.clone())).collect();
+        rf_win::git::set_trusted_repos(&trusted);
         rf_win::drives::set_hidden(rf_win::drives::mask_of_letters(&self.hidden_drives));
         // (a text that is no colour is no colour: Windows' accent)
         rf_win::accent::set_override(rf_win::accent::parse_hex(&self.accent_color));

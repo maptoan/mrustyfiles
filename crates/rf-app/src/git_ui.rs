@@ -38,7 +38,7 @@ fn show_sync_menu(view: View, root: PathBuf, remote: Option<String>, ahead: u32,
     type Op = fn(&Path, &mut dyn FnMut(&str)) -> anyhow::Result<()>;
     let item = |label: &str, icon: L, hint: Option<String>, title: &'static str, op: Op| {
         let (view, root) = (view.clone(), root.clone());
-        let mut it = Item::action(label.to_string(), MenuIcon::Lucide(icon), move |_, cx| run_op(cx, format!("{}: {}", crate::i18n::t(title), repo_name(&root)), root.clone(), op, view.clone()));
+        let mut it = Item::action(label.to_string(), MenuIcon::Lucide(icon), move |window, cx| run_op(window, cx, format!("{}: {}", crate::i18n::t(title), repo_name(&root)), root.clone(), op, view.clone()));
         if let Some(h) = hint {
             it = it.hint(h);
         }
@@ -71,36 +71,113 @@ fn repo_name(root: &Path) -> String {
     rf_core::history::display_name(root)
 }
 
-fn run_op(cx: &mut App, title: String, root: PathBuf, op: fn(&Path, &mut dyn FnMut(&str)) -> anyhow::Result<()>, view: View) {
-    crate::status_center::start_with(
-        cx,
-        title,
-        move |t| {
-            op(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
-            Ok(true)
-        },
-        Some(Box::new(move |_, cx| refresh(&view, cx))),
-    );
+fn ensure_trusted_then(
+    root: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+    on_ready: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    let handle = window.window_handle();
+    let task = cx.background_executor().spawn({
+        let root = root.clone();
+        async move { git::inspect_repo_programs(&root).map_err(|e| format!("{e:#}")) }
+    });
+    cx.spawn(async move |cx| {
+        let res = task.await;
+        let _ = cx.update_window(handle, |_, window, cx| match res {
+            Err(e) => error_dialog(crate::i18n::tx("Depo denetlenemedi", "Could not inspect repository"), e, window, cx),
+            Ok(insp) => {
+                if insp.is_clean() || git::is_repo_trusted(&insp.canonical_root, &insp.inspect_hash) {
+                    on_ready(window, cx);
+                } else {
+                    let details = insp.findings.join("\n");
+                    let msg = format!(
+                        "{}\n\n{}\n\n{}",
+                        crate::i18n::tx(
+                            "Bu depo yapılandırmasında veya kancalarında harici programlar tanımlı:",
+                            "This repository defines external programs in its config or hooks:"
+                        ),
+                        details,
+                        crate::i18n::tx(
+                            "Onaylarsanız filtreler (ör. Git LFS), kancalar (hooks) ve sshCommand bu depo için çalıştırılabilecektir.",
+                            "If you trust it, filters (e.g. Git LFS), hooks, and sshCommand will be allowed to run for this repository."
+                        ),
+                    );
+                    let on_ready = std::rc::Rc::new(std::cell::RefCell::new(Some(
+                        Box::new(on_ready) as Box<dyn FnOnce(&mut Window, &mut App)>,
+                    )));
+                    let root_str = insp.canonical_root.to_string_lossy().into_owned();
+                    let hash = insp.inspect_hash.clone();
+                    let canon = insp.canonical_root.clone();
+                    let trust_btn = Button::new(
+                        crate::i18n::tx("Güven ve devam et", "Trust and continue"),
+                        Kind::Primary,
+                        move |_, window, cx| {
+                            git::trust_repo(&canon, &hash);
+                            cx.update_global::<crate::settings::Settings, _>(|s, _| {
+                                s.trusted_repos.retain(|r| !r.root.eq_ignore_ascii_case(&root_str));
+                                s.trusted_repos.push(crate::settings::TrustedRepo {
+                                    root: root_str.clone(),
+                                    hash: hash.clone(),
+                                });
+                            });
+                            let snapshot = cx.global::<crate::settings::Settings>().clone();
+                            std::thread::spawn(move || snapshot.save());
+                            if let Some(cb) = on_ready.borrow_mut().take() {
+                                cb(window, cx);
+                            }
+                            Ok(())
+                        },
+                    );
+                    prompt::show(
+                        crate::i18n::tx("Bu depoya güvenilsin mi?", "Trust this repository?"),
+                        Some(msg),
+                        None,
+                        vec![trust_btn, Button::cancel()],
+                        window,
+                        cx,
+                    );
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+fn run_op(window: &mut Window, cx: &mut App, title: String, root: PathBuf, op: fn(&Path, &mut dyn FnMut(&str)) -> anyhow::Result<()>, view: View) {
+    ensure_trusted_then(root.clone(), window, cx, move |_, cx| {
+        crate::status_center::start_with(
+            cx,
+            title,
+            move |t| {
+                op(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
+                Ok(true)
+            },
+            Some(Box::new(move |_, cx| refresh(&view, cx))),
+        );
+    });
 }
 
 /// "Commit changes…": a message, then everything is staged and committed.
 fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
-    let go = Button::new(t!("Kaydet"), Kind::Primary, move |msg, _, cx| {
+    let go = Button::new(t!("Kaydet"), Kind::Primary, move |msg, window, cx| {
         let msg = msg.unwrap_or_default().trim().to_string();
         if msg.is_empty() {
             return Err(t!("Ne değiştiğini kısaca yazın").into());
         }
         let (root, view) = (root.clone(), view.clone());
         let title = format!("{} {}", t!("Kaydediliyor:"), repo_name(&root));
-        crate::status_center::start_with(
-            cx,
-            title,
-            move |_| {
-                git::commit_all(&root, &msg)?;
-                Ok(true)
-            },
-            Some(Box::new(move |_, cx| refresh(&view, cx))),
-        );
+        ensure_trusted_then(root.clone(), window, cx, move |_, cx| {
+            crate::status_center::start_with(
+                cx,
+                title,
+                move |_| {
+                    git::commit_all(&root, &msg)?;
+                    Ok(true)
+                },
+                Some(Box::new(move |_, cx| refresh(&view, cx))),
+            );
+        });
         Ok(())
     });
     prompt::show(
@@ -117,25 +194,33 @@ fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
 /// sends the current branch (with upstream) right away.
 fn connect_dialog(view: View, root: PathBuf, current: Option<String>, window: &mut Window, cx: &mut App) {
     let start = |push: bool, view: View, root: PathBuf| {
-        move |url: Option<String>, _: &mut Window, cx: &mut App| -> Result<(), String> {
+        move |url: Option<String>, window: &mut Window, cx: &mut App| -> Result<(), String> {
             let url = url.unwrap_or_default().trim().to_string();
             if url.is_empty() {
                 return Err(t!("Depo adresini girin").into());
             }
             let (root, view) = (root.clone(), view.clone());
             let title = format!("{} {}", t!("Uzak depoya bağlanıyor:"), repo_name(&root));
-            crate::status_center::start_with(
-                cx,
-                title,
-                move |t| {
-                    git::connect_remote(&root, &url)?;
-                    if push {
-                        git::push(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
-                    }
-                    Ok(true)
-                },
-                Some(Box::new(move |_, cx| refresh(&view, cx))),
-            );
+            let root_for_trust = root.clone();
+            let run_connect = move |cx: &mut App| {
+                crate::status_center::start_with(
+                    cx,
+                    title,
+                    move |t| {
+                        git::connect_remote(&root, &url)?;
+                        if push {
+                            git::push(&root, &mut |line: &str| (t.on_progress)(0, 0, Some(line.to_string())))?;
+                        }
+                        Ok(true)
+                    },
+                    Some(Box::new(move |_, cx| refresh(&view, cx))),
+                );
+            };
+            if push {
+                ensure_trusted_then(root_for_trust, window, cx, move |_, cx| run_connect(cx));
+            } else {
+                run_connect(cx);
+            }
             Ok(())
         }
     };
@@ -278,6 +363,12 @@ pub fn branch_menu(view: View, root: PathBuf, pos: Point<Pixels>, window: &mut W
 }
 
 fn checkout(view: View, root: PathBuf, branch: String, mode: CheckoutMode, window: &mut Window, cx: &mut App) {
+    ensure_trusted_then(root.clone(), window, cx, move |window, cx| {
+        checkout_trusted(view, root, branch, mode, window, cx);
+    });
+}
+
+fn checkout_trusted(view: View, root: PathBuf, branch: String, mode: CheckoutMode, window: &mut Window, cx: &mut App) {
     let handle = window.window_handle();
     let task = cx.background_executor().spawn({
         let (root, branch) = (root.clone(), branch.clone());

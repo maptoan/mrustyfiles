@@ -14589,5 +14589,35 @@
   "key": "en:When off, only isolated prevhost.exe preview handlers run; some legacy handlers may not load",
   "tr": "Kapatıldığında yalnızca izole prevhost.exe önizleyicileri çalışır; bazı eski önizleyiciler açılmayabilir",
   "en": "When off, only isolated prevhost.exe preview handlers run; some legacy handlers may not load"
+ },
+ {
+  "id": "a805c0d8",
+  "key": "en:Could not inspect repository",
+  "tr": "Depo denetlenemedi",
+  "en": "Could not inspect repository"
+ },
+ {
+  "id": "53bee704",
+  "key": "en:This repository defines external programs in its config or hooks:",
+  "tr": "Bu depo yapılandırmasında veya kancalarında harici programlar tanımlı:",
+  "en": "This repository defines external programs in its config or hooks:"
+ },
+ {
+  "id": "35fa0830",
+  "key": "en:If you trust it, filters (e.g. Git LFS), hooks, and sshCommand will be allowed to run for this repository.",
+  "tr": "Onaylarsanız filtreler (ör. Git LFS), kancalar (hooks) ve sshCommand bu depo için çalıştırılabilecektir.",
+  "en": "If you trust it, filters (e.g. Git LFS), hooks, and sshCommand will be allowed to run for this repository."
+ },
+ {
+  "id": "8451f934",
+  "key": "en:Trust and continue",
+  "tr": "Güven ve devam et",
+  "en": "Trust and continue"
+ },
+ {
+  "id": "bb002ac7",
+  "key": "en:Trust this repository?",
+  "tr": "Bu depoya güvenilsin mi?",
+  "en": "Trust this repository?"
  }
 ]
