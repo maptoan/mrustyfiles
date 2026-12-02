@@ -29,7 +29,7 @@ pub struct Found {
 /// Is `p` a file a program can be started from? App execution aliases (`wt.exe`, `python.exe` stubs in `WindowsApps`) are
 /// reparse points that `std::fs::metadata` (and so `Path::exists`) refuses to follow, so the link itself is looked at.
 pub fn is_program_file(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).map(|m| !m.is_dir()).unwrap_or(false)
+    crate::sysprog::is_program_file(p)
 }
 
 /// True when `p` ends in one of `addrcmd::EXEC_EXTS` (`com`, `exe`, `bat`, `cmd`).

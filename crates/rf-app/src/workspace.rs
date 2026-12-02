@@ -5406,7 +5406,7 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
                 None => match rf_win::sysprog::resolve_on_path_excluding(&["Code.exe", "code.cmd"], &[&dir]) {
                     Some(found) if found.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cmd")) => {
                         let direct_exe = found.parent().and_then(|p| p.parent()).map(|root| root.join("Code.exe"));
-                        if let Some(code_exe) = direct_exe.filter(|p| rf_win::runcmd::is_program_file(p)) {
+                        if let Some(code_exe) = direct_exe.filter(|p| rf_win::sysprog::is_program_file(p)) {
                             std::process::Command::new(code_exe).arg(&dir).spawn()
                         } else if has_cmd_metachar(&dir.to_string_lossy()) {
                             Err(std::io::Error::new(

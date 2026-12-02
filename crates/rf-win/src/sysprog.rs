@@ -146,6 +146,12 @@ pub fn resolve_on_path_excluding(names: &[&str], excluded: &[&Path]) -> Option<P
     None
 }
 
+/// Is `p` a file a program can be started from? App execution aliases (`wt.exe`, `python.exe` stubs in `WindowsApps`) are
+/// reparse points that `std::fs::metadata` (and so `Path::exists`) refuses to follow, so the link itself is looked at.
+pub fn is_program_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).map(|m| !m.is_dir()).unwrap_or(false)
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
