@@ -412,8 +412,17 @@ impl UpdateManager {
         let partial_file = final_target_file.with_extension("partial");
 
         if final_target_file.exists() {
-            info!("Package already exists on disk, skipping download: '{:?}'", final_target_file);
-            return Ok(());
+            // rustyfiles: verify checksum before trusting an already-present package; delete and re-download once if corrupt.
+            match self.verify_package_checksum(&final_target_file, &update.TargetFullRelease) {
+                Ok(()) => {
+                    info!("Package already exists on disk and passed checksum, skipping download: {:?}", final_target_file);
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn!("Existing package {:?} failed checksum ({}), deleting and re-downloading.", final_target_file, e);
+                    let _ = fs::remove_file(&final_target_file);
+                }
+            }
         }
 
         let old_nupkg_pattern = format!("{}/*.nupkg", packages_dir.to_string_lossy());
@@ -439,8 +448,9 @@ impl UpdateManager {
 
         if update.BaseRelease.is_some() && !update.DeltasToTarget.is_empty() {
             info!("Beginning delta update process.");
-            if self.download_and_apply_delta_updates(update, &partial_file, progress.clone()).is_err() {
-                info!("Falling back to full update...");
+            if let Err(e) = self.download_and_apply_delta_updates(update, &partial_file, progress.clone()) {
+                warn!("Delta update failed ({}), falling back to full update...", e);
+                let _ = fs::remove_file(&partial_file);
                 self.inner
                     .source
                     .download_release_entry(&update.TargetFullRelease, &partial_file, progress)?;
@@ -547,6 +557,9 @@ impl UpdateManager {
             return Err(Error::Io(std::io::Error::other("Process exited with non-zero status")));
         }
 
+        // rustyfiles: verify the reconstructed full package checksum before returning.
+        self.verify_package_checksum(output_file, &update.TargetFullRelease)?;
+
         if let Some(progress) = &progress {
             let _ = progress.send(100);
         }
@@ -554,29 +567,7 @@ impl UpdateManager {
     }
 
     fn verify_package_checksum(&self, file: &Path, asset: &VelopackAsset) -> Result<(), Error> {
-        let file_size = file.metadata()?.len();
-        if file_size != asset.Size {
-            error!("File size mismatch for file '{:?}': expected {}, got {}", file, asset.Size, file_size);
-            return Err(Error::SizeInvalid(file.to_path_buf(), asset.Size, file_size));
-        }
-
-        // SHA1 is required and should always be present in the remote feed.
-        // SHA256 is optional and only supported by newer clients, so if it's
-        // missing from the remote asset we fall back to verifying SHA1 only.
-        let (sha1, sha256) = misc::calculate_sha1_sha256(file)?;
-        if !asset.SHA256.is_empty() {
-            if !sha256.eq_ignore_ascii_case(&asset.SHA256) {
-                error!(
-                    "SHA256 checksum mismatch for file '{:?}': expected '{}', got '{}'",
-                    file, asset.SHA256, sha256
-                );
-                return Err(Error::ChecksumInvalid(file.to_path_buf(), asset.SHA256.clone(), sha256));
-            }
-        } else if !sha1.eq_ignore_ascii_case(&asset.SHA1) {
-            error!("SHA1 checksum mismatch for file '{:?}': expected '{}', got '{}'", file, asset.SHA1, sha1);
-            return Err(Error::ChecksumInvalid(file.to_path_buf(), asset.SHA1.clone(), sha1));
-        }
-        Ok(())
+        verify_file_checksum(file, asset)
     }
 
     /// This will exit your app immediately, apply updates, and then relaunch the app.
@@ -712,5 +703,73 @@ pub(crate) fn local_path_to_asset(manifest: &Manifest, path: &Path) -> VelopackA
         Size: path.metadata().map(|m| m.len()).unwrap_or(0),
         NotesMarkdown: manifest.release_notes.clone(),
         NotesHtml: manifest.release_notes_html.clone(),
+    }
+}
+
+/// Verifies file size and SHA256 checksum for an asset (refusing SHA1 fallback).
+pub(crate) fn verify_file_checksum(file: &Path, asset: &VelopackAsset) -> Result<(), Error> {
+    let file_size = file.metadata()?.len();
+    if file_size != asset.Size {
+        error!("File size mismatch for file {:?}: expected {}, got {}", file, asset.Size, file_size);
+        return Err(Error::SizeInvalid(file.to_path_buf(), asset.Size, file_size));
+    }
+
+    // rustyfiles: require SHA256 (do not fall back to SHA1 when SHA256 is missing/empty).
+    if asset.SHA256.trim().is_empty() {
+        error!("Missing required SHA256 checksum for asset {} (refusing SHA1 fallback)", asset.FileName);
+        return Err(Error::InvalidPackage(format!("Asset {} is missing required SHA256 checksum", asset.FileName)));
+    }
+
+    let (_sha1, sha256) = misc::calculate_sha1_sha256(file)?;
+    if !sha256.eq_ignore_ascii_case(&asset.SHA256) {
+        error!("SHA256 checksum mismatch for file {:?}: expected {}, got {}", file, asset.SHA256, sha256);
+        return Err(Error::ChecksumInvalid(file.to_path_buf(), asset.SHA256.clone(), sha256));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod manager_checksum_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn verify_file_checksum_rejects_empty_sha256_even_when_sha1_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pkg.nupkg");
+        let mut f = fs::File::create(&path).unwrap();
+        f.write_all(b"hello world").unwrap();
+        drop(f);
+
+        let asset = VelopackAsset {
+            FileName: "pkg.nupkg".into(),
+            Size: 11,
+            SHA1: "2AAE6C35C94FCFB415DBE95F408B9CE91EE846ED".into(),
+            SHA256: String::new(),
+            ..Default::default()
+        };
+        let err = verify_file_checksum(&path, &asset).unwrap_err();
+        assert!(matches!(err, Error::InvalidPackage(_)), "unexpected err: {err:?}");
+    }
+
+    #[test]
+    fn verify_file_checksum_accepts_valid_sha256_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pkg.nupkg");
+        fs::write(&path, b"hello world").unwrap();
+
+        let ok_asset = VelopackAsset {
+            FileName: "pkg.nupkg".into(),
+            Size: 11,
+            SHA256: "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9".into(),
+            ..Default::default()
+        };
+        assert!(verify_file_checksum(&path, &ok_asset).is_ok());
+
+        let bad_asset = VelopackAsset {
+            SHA256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+            ..ok_asset
+        };
+        assert!(matches!(verify_file_checksum(&path, &bad_asset), Err(Error::ChecksumInvalid(..))));
     }
 }

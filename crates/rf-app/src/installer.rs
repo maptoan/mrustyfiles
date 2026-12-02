@@ -191,6 +191,10 @@ fn fake_check(download: bool) {
     use std::thread::sleep;
     set(State::Checking);
     sleep(Duration::from_millis(1500));
+            if let Err(e) = validate_update_checksums(&info) {
+                set(State::Failed(e));
+                return;
+            }
     if !download {
         set(State::Available("9.9.9".into()));
         return;
@@ -272,6 +276,19 @@ pub fn deltas_are_the_smaller_download(deltas: &[u64], full: u64) -> bool {
 /// update. I don't want to update anything, until I do it myself."): the About page's "Check for updates" button downloaded what it
 /// found whatever "Download updates automatically" said. With that switch off a check now only looks. Blocking: call off the UI
 /// thread.
+/// Rejects update metadata when any asset to download lacks a SHA-256 checksum.
+pub fn validate_update_checksums(info: &UpdateInfo) -> Result<(), String> {
+    if info.TargetFullRelease.SHA256.trim().is_empty() {
+        return Err(format!("update {} is missing a SHA-256 checksum", info.TargetFullRelease.Version));
+    }
+    for delta in &info.DeltasToTarget {
+        if delta.SHA256.trim().is_empty() {
+            return Err(format!("delta {} is missing a SHA-256 checksum", delta.FileName));
+        }
+    }
+    Ok(())
+}
+
 pub fn check(download: bool) {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_check(download);
@@ -322,6 +339,10 @@ pub fn download_available() {
 
 /// Downloads `info` and makes it the update applied at the next start.
 fn fetch(um: &UpdateManager, info: UpdateInfo) {
+    if let Err(e) = validate_update_checksums(&info) {
+        set(State::Failed(e));
+        return;
+    }
     let v = info.TargetFullRelease.Version.clone();
     set(State::Downloading(v.clone(), 0));
     // Velopack reports 0–100 on a channel; mirror it into the state while it downloads
@@ -616,5 +637,24 @@ mod important_tests {
         assert!(!any_important(&list, "0.8.5", "0.8.6"), "the important one is after the target");
         assert!(!any_important(&[rel("v0.8.7", false)], "0.8.6", "0.8.7"));
         assert!(!any_important(&list, "x", "0.8.9"), "an unreadable version: ordinary");
+
+    #[test]
+    fn empty_sha256_is_rejected() {
+        let mut info = super::UpdateInfo::default();
+        info.TargetFullRelease.Version = "1.0.7".into();
+        info.TargetFullRelease.FileName = "rustyfiles-1.0.7-full.nupkg".into();
+        info.TargetFullRelease.SHA1 = "2AAE6C35C94FCFB415DBE95F408B9CE91EE846ED".into();
+        assert!(super::validate_update_checksums(&info).is_err());
+
+        info.TargetFullRelease.SHA256 = "B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9".into();
+        assert!(super::validate_update_checksums(&info).is_ok());
+
+        info.DeltasToTarget.push(velopack::VelopackAsset {
+            FileName: "rustyfiles-1.0.7-delta.nupkg".into(),
+            SHA256: String::new(),
+            ..Default::default()
+        });
+        assert!(super::validate_update_checksums(&info).is_err());
+    }
     }
 }

@@ -14,3 +14,5 @@ if Velopack lets the TLS roots be chosen by then).
 The second change, in `src/manager.rs` (`download_and_apply_delta_updates`): each delta package's download progress is
 passed on into the overall progress (0-70 %) instead of `None`. A single delta showed 0 % until it had arrived, minutes on a slow
 line (a Discord report: "stuck at 0% for ~10 minutes, then suddenly ready").
+
+The third change, in `src/manager.rs` (`verify_package_checksum`, `download_updates`, `download_and_apply_delta_updates`): SHA-1 fallback is removed (`asset.SHA256` is required); an existing package on disk is verified with `verify_package_checksum` before returning `Ok` (deleted and re-downloaded once if corrupt); and the full package reconstructed from delta patches is verified with `verify_package_checksum` before renaming or extracting `Squirrel.exe`.
