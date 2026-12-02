@@ -154,13 +154,54 @@ fn resolve_bare_name(name: &str) -> Option<PathBuf> {
     }
 }
 
+/// When running `...\mingw64\bin\git.exe` directly (bypassing `cmd\git.exe`), Git for Windows's
+/// wrapper is not there to add `mingw64\bin` and `usr\bin` to `PATH`. Prepend them when present so
+/// hooks and `filter.*` commands (like `cat`) find Git's bundled POSIX tools.
+fn add_git_tool_dirs(c: &mut Command, program: &str) {
+    let p = Path::new(program);
+    let Some(bin_dir) = p.parent() else { return };
+    if !bin_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
+        return;
+    }
+    let Some(mingw_dir) = bin_dir.parent() else { return };
+    if !mingw_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("mingw64")) {
+        return;
+    }
+    let Some(git_root) = mingw_dir.parent() else { return };
+    let usr_bin = git_root.join("usr").join("bin");
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if bin_dir.is_dir() {
+        extra.push(bin_dir.to_path_buf());
+    }
+    if usr_bin.is_dir() {
+        extra.push(usr_bin);
+    }
+    if extra.is_empty() {
+        return;
+    }
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let existing: Vec<PathBuf> = std::env::split_paths(&current).collect();
+    let mut combined: Vec<PathBuf> = extra
+        .into_iter()
+        .filter(|d| !existing.iter().any(|e| e.to_string_lossy().eq_ignore_ascii_case(&d.to_string_lossy())))
+        .collect();
+    if combined.is_empty() {
+        return;
+    }
+    combined.extend(existing);
+    if let Ok(joined) = std::env::join_paths(combined) {
+        c.env("PATH", joined);
+    }
+}
+
 /// A command that runs Git, with nothing but the program set. Run it after [`check`].
 pub(crate) fn command() -> Command {
     let chosen_setting = chosen();
     let Some(program) = named(&chosen_setting) else {
         return Command::new("");
     };
-    let mut c = Command::new(program);
+    let mut c = Command::new(&program);
+    add_git_tool_dirs(&mut c, &program);
     if !chosen_setting.is_empty() {
         // (the variables `git::git_cmd` sets reach a Git inside WSL only when they are named here; without them it may wait for a
         // password in a console nobody sees)

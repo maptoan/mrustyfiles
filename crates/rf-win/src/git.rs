@@ -2238,7 +2238,9 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         let insp = inspect_repo_programs(&dir).unwrap();
         assert!(!insp.is_clean());
         trust_repo(&insp.canonical_root, &insp.inspect_hash);
-        assert!(commit_all(&dir, "trusted commit").is_ok());
+        if let Err(e) = commit_all(&dir, "trusted commit") {
+            panic!("trusted commit failed: {e:?}");
+        }
         assert!(lfs_marker.exists(), "lfs filter should run in trusted active commit");
 
         let _ = std::fs::remove_file(&lfs_marker);
