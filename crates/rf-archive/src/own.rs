@@ -3,13 +3,14 @@
 //! reports progress and relays cancellation.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::{Cancelled, ExtractStats, PasswordError, Progress, names, sanitize, timeconv};
 
@@ -79,14 +80,16 @@ pub(crate) fn mtime(e: &rarchive::Entry) -> Option<std::time::SystemTime> {
 struct Shared<'a> {
     dest: &'a Path,
     only: &'a crate::Only,
-    /// `Options::max_bytes`: the most all the writers may write.
-    max: u64,
+    budget: crate::Budget,
     done: AtomicU64,
     cancel: AtomicBool,
     stats: Mutex<ExtractStats>,
     current: Mutex<String>,
     /// The first error a writer hit (its own: disk full, cancelled, …).
     error: Mutex<Option<anyhow::Error>>,
+    /// Directories whose full ancestor chain has already been verified non-reparse.
+    verified_dirs: Mutex<HashSet<PathBuf>>,
+    zone_identifier: Option<Vec<u8>>,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -195,14 +198,14 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         let wanted = self.sh.dest.join(&rel);
         if e.is_dir {
-            std::fs::create_dir_all(&wanted)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Klasör oluşturulamadı: {}", wanted.display()))))?;
+            super::ensure_dir_no_reparse_sync(&wanted, &self.sh.verified_dirs)
+                .map_err(|x| self.fail(x))?;
             self.sh.stats.lock().unwrap().dirs += 1;
             return Ok(false);
         }
         if let Some(parent) = wanted.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Klasör oluşturulamadı: {}", parent.display()))))?;
+            super::ensure_dir_no_reparse_sync(parent, &self.sh.verified_dirs)
+                .map_err(|x| self.fail(x))?;
         }
         // Never overwrite: pick a free name; create_new closes the race window (other
         // threads may be creating files in the same folder).
@@ -230,15 +233,15 @@ impl rarchive::Sink for DiskSink<'_> {
     fn data(&mut self, b: &[u8]) -> io::Result<()> {
         self.check_cancel()?;
         let Some(o) = self.open.as_mut() else { return Ok(()) };
+        if let Err(e) = self.sh.budget.reserve(b.len() as u64) {
+            return Err(self.fail(e));
+        }
         if let Err(x) = o.w.write_all(b) {
             let target = o.target.display().to_string();
             return Err(self.fail(anyhow::Error::new(x).context(format!("Yazılamadı: {target}"))));
         }
         o.written += b.len() as u64;
-        let done = self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed) + b.len() as u64;
-        if done > self.sh.max {
-            return Err(self.fail(crate::too_big()));
-        }
+        self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -254,6 +257,9 @@ impl rarchive::Sink for DiskSink<'_> {
                 return Err(self.fail(anyhow::Error::new(x.into_error()).context(format!("Yazılamadı: {}", target.display()))));
             }
         };
+        if let Some(z) = self.sh.zone_identifier.as_deref() {
+            crate::write_zone(&target, z);
+        }
         if let Some(t) = o.mtime {
             let _ = file.set_modified(t);
         }
@@ -281,6 +287,8 @@ pub(crate) fn extract(
     a: rarchive::Archive,
     dest: &Path,
     only: &crate::Only,
+    budget: crate::Budget,
+    zone_identifier: Option<&[u8]>,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -292,17 +300,20 @@ pub(crate) fn extract(
             total += e.size;
         }
     }
-    std::fs::create_dir_all(dest).with_context(|| format!("Klasör oluşturulamadı: {}", dest.display()))?;
+    let verified_dirs = Mutex::new(HashSet::new());
+    super::ensure_dir_no_reparse_sync(dest, &verified_dirs)?;
     let sh = Shared {
         dest,
         only,
-        max: crate::MAX_BYTES.with(|m| m.get()),
+        budget,
         done: AtomicU64::new(0),
         // a cancel that is already pending stops the first member
         cancel: AtomicBool::new(cancelled()),
         stats: Mutex::new(ExtractStats::default()),
         current: Mutex::new(String::new()),
         error: Mutex::new(None),
+        verified_dirs,
+        zone_identifier: zone_identifier.map(Vec::from),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();

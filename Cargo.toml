@@ -89,6 +89,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Ole",
+    "Win32_System_JobObjects",
     "Win32_System_Threading",
     "Win32_System_Search",
     "Win32_System_Variant",
@@ -188,6 +189,10 @@ codegen-units = 4
 panic = "abort"
 strip = true
 debug = false
+
+[profile.release-dll]
+inherits = "release"
+panic = "unwind"
 
 # Iterating on optimized builds: release without LTO, incremental. A one-line change in rf-app
 # took 144 s with --release (thin LTO links the two exes) against ~10 s in dev (measured by the

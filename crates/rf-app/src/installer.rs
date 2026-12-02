@@ -36,10 +36,7 @@ pub fn startup() {
     let first = std::env::args().nth(1);
     VelopackApp::build()
         .set_auto_apply_on_startup(applies_update_at_start(first.as_deref()))
-        .on_after_install_fast_callback(|_| {
-            after_install_or_update();
-            dialogs_on_by_default();
-        })
+        .on_after_install_fast_callback(|_| after_install_or_update())
         .on_after_update_fast_callback(|_| after_install_or_update())
         .on_before_uninstall_fast_callback(|_| before_uninstall())
         .run();
@@ -67,14 +64,6 @@ fn after_install_or_update() {
     }
 }
 
-/// A fresh install turns on rustyfiles' Open/Save dialogs (per user, no admin rights; Settings →
-/// Advanced turns them off). Updates don't, so someone who turned them off keeps them off.
-fn dialogs_on_by_default() {
-    if !rf_win::dialog_reg::is_enabled(rf_win::dialog_reg::CLASSES) {
-        let _ = crate::dialog_registration(crate::DialogReg::Enable);
-    }
-}
-
 /// Everything rustyfiles changed in Windows goes back (settings in %APPDATA% stay).
 fn before_uninstall() {
     let classes = rf_win::default_fm::CLASSES;
@@ -82,6 +71,11 @@ fn before_uninstall() {
         let _ = rf_win::default_fm::disable(classes);
     }
     let _ = rf_win::dialog_reg::disable(rf_win::dialog_reg::CLASSES);
+    if let Ok(me) = std::env::current_exe() {
+        let guard = rf_win::shell_switch::guard_next_to(&me).unwrap_or_else(|| me.with_file_name(rf_win::shell_switch::GUARD_FILE));
+        let _ = rf_win::shell_switch::set(&guard, false);
+    }
+    crate::hyperdownload::unregister_host();
     let none = Path::new("");
     let _ = rf_win::dialogs::set_start_with_windows_as("DirectLook", none, &[], false);
     let _ = rf_win::dialogs::set_start_with_windows(none, false);

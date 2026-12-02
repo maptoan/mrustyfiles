@@ -6,14 +6,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, HMODULE, HWND, LocalFree, WAIT_OBJECT_0};
+use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ASFW_ANY, DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
+    AllowSetForegroundWindow, DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostQuitMessage, QS_ALLINPUT,
     TranslateMessage, WM_QUIT,
 };
 use windows::core::{HSTRING, PCWSTR};
@@ -22,6 +24,8 @@ use crate::proto::{Request, Response};
 
 /// How long rustyfiles may take to pick up the request (a cold start is well under a second).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an overlapped pipe I/O operation may wait before falling back to the Windows dialog.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The folder this DLL was loaded from (rustyfiles.exe sits next to it).
 fn own_dir() -> Option<PathBuf> {
@@ -52,14 +56,14 @@ impl Drop for Handle {
 }
 
 /// Waits for `event` while dispatching the thread's messages. `false` on timeout or WM_QUIT.
-fn pump_until(event: HANDLE, timeout: Option<Duration>) -> bool {
+fn pump_until(event: HANDLE, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
-        let left = timeout.map(|t| t.saturating_sub(start.elapsed()));
-        if left == Some(Duration::ZERO) {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
             return false;
         }
-        let ms = left.map_or(u32::MAX, |l| l.as_millis().min(u32::MAX as u128 - 1) as u32);
+        let ms = left.as_millis().min(u32::MAX as u128 - 1) as u32;
         let r = unsafe { MsgWaitForMultipleObjectsEx(Some(&[event]), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         if r == WAIT_OBJECT_0 {
             return true;
@@ -85,6 +89,7 @@ fn pump_until(event: HANDLE, timeout: Option<Duration>) -> bool {
 
 /// Overlapped read/write of exactly `buf.len()` bytes, pumping messages meanwhile.
 fn io(pipe: HANDLE, event: HANDLE, buf: &mut [u8], write: bool) -> bool {
+    let deadline = Instant::now() + IO_TIMEOUT;
     let mut done = 0usize;
     while done < buf.len() {
         let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
@@ -99,7 +104,8 @@ fn io(pipe: HANDLE, event: HANDLE, buf: &mut [u8], write: bool) -> bool {
         match r {
             Ok(()) => {}
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                if !pump_until(event, None) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || !pump_until(event, left) {
                     return false;
                 }
                 if unsafe { GetOverlappedResult(pipe, &ov, &mut n, false) }.is_err() {
@@ -142,6 +148,59 @@ fn client_image(pipe: HANDLE) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
 }
 
+struct OwnedSd(PSECURITY_DESCRIPTOR);
+
+impl OwnedSd {
+    fn as_attrs(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0.0,
+            bInheritHandle: false.into(),
+        }
+    }
+}
+
+impl Drop for OwnedSd {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+        }
+    }
+}
+
+fn sddl(sid: &str) -> String {
+    format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)")
+}
+
+fn current_sid() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let _token_guard = Handle(token);
+        let mut need = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut need);
+        if need == 0 || need > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+        GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), need, &mut need).ok()?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut text = windows::core::PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
+        let sid = text.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        sid
+    }
+}
+
+fn current_user_only_sd() -> Option<OwnedSd> {
+    let sid = current_sid()?;
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let w: Vec<u16> = sddl(&sid).encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(w.as_ptr()), SDDL_REVISION_1, &mut sd, None) }.ok()?;
+    Some(OwnedSd(sd))
+}
+
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     a.to_string_lossy().trim_start_matches(r"\\?\").eq_ignore_ascii_case(b.to_string_lossy().trim_start_matches(r"\\?\"))
 }
@@ -160,6 +219,8 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
         crate::log(&format!("pick: no rustyfiles.exe found from {}", dir.display()));
         return None;
     };
+    let sd = current_user_only_sd()?;
+    let attrs = sd.as_attrs();
     unsafe {
         let pipe = Handle(
             // (the first and only instance of the name, and not from another PC)
@@ -171,7 +232,7 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
                 64 << 10,
                 64 << 10,
                 0,
-                None,
+                Some(&attrs),
             ),
         );
         if pipe.0.is_invalid() {
@@ -179,10 +240,12 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
         }
         let event = Handle(CreateEventW(None, true, false, None).ok()?);
         // rustyfiles' window has to come to the front over this app
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        if let Err(e) = std::process::Command::new(&exe).args(["--pick", &name]).spawn() {
-            crate::log(&format!("pick: can't start {}: {e}", exe.display()));
-            return None;
+        match std::process::Command::new(&exe).args(["--pick", &name]).spawn() {
+            Ok(child) => { let _ = AllowSetForegroundWindow(child.id()); }
+            Err(e) => {
+                crate::log(&format!("pick: can't start {}: {e}", exe.display()));
+                return None;
+            }
         }
 
         let mut ov = OVERLAPPED { hEvent: event.0, ..Default::default() };
@@ -190,7 +253,7 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
             Ok(()) => {}
             Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                if !pump_until(event.0, Some(CONNECT_TIMEOUT)) {
+                if !pump_until(event.0, CONNECT_TIMEOUT) {
                     crate::log("pick: rustyfiles didn't connect");
                     return None;
                 }
@@ -223,5 +286,24 @@ pub fn pick(req: &Request, owner: HWND) -> Option<Response> {
             return None;
         }
         serde_json::from_slice(&body).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sddl_grants_user_system_and_admins() {
+        assert_eq!(sddl("S-1-5-21-1-2-3"), "D:P(A;;GA;;;S-1-5-21-1-2-3)(A;;GA;;;SY)(A;;GA;;;BA)");
+        assert!(current_user_only_sd().is_some());
+    }
+
+    #[test]
+    fn pump_until_returns_false_on_timeout() {
+        let event = Handle(unsafe { CreateEventW(None, true, false, None) }.unwrap());
+        let start = Instant::now();
+        assert!(!pump_until(event.0, Duration::from_millis(25)));
+        assert!(start.elapsed() >= Duration::from_millis(15));
     }
 }
