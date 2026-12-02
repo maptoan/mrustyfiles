@@ -1927,6 +1927,7 @@ mod tests {
             copied: vec![pair],
             src_dirs: Vec::new(),
             cancelled: false,
+            held: Vec::new(),
         };
         (src, dst, out)
     }

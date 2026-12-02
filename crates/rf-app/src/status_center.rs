@@ -1297,7 +1297,7 @@ fn start_extract_batch(cx: &mut App, archives: Vec<std::path::PathBuf>, need: Ve
 pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo) {
     let dest_dir = match &to {
         ExtractTo::Into(d) | ExtractTo::SmartInto(d) => d.clone(),
-        ExtractTo::Here | ExtractTo::Folder => archives
+        ExtractTo::Here | ExtractTo::Named | ExtractTo::Smart => archives
             .first()
             .and_then(|a| a.parent().map(|p| p.to_path_buf()))
             .unwrap_or_else(|| std::path::PathBuf::from(".")),
