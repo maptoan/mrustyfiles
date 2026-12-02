@@ -14,6 +14,31 @@ pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
+/// Pinned Authenticode signer subject for rustyfiles binaries (empty = unsigned channel).
+pub const RF_SIGNER_SUBJECT: &str = match option_env!("RF_SIGNER_SUBJECT") {
+    Some(s) => s,
+    None => "",
+};
+
+/// Pinned Authenticode signer subject for Velopack Squirrel.exe (empty = valid + timestamped only).
+pub const RF_SQUIRREL_SUBJECT: &str = match option_env!("RF_SQUIRREL_SUBJECT") {
+    Some(s) => s,
+    None => "",
+};
+
+pub fn signing_channel_enabled() -> bool {
+    !RF_SIGNER_SUBJECT.trim().is_empty()
+}
+
+fn register_package_verifier() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if signing_channel_enabled() {
+        ONCE.call_once(|| {
+            velopack::set_package_verifier(|path, asset| verify_nupkg_pes(path, &asset.Version));
+        });
+    }
+}
+
 /// Whether a process started with this first argument may apply a waiting update as it starts. Velopack does that before any code
 /// of ours runs, and it ends every running rustyfiles process to do it.
 ///
@@ -33,6 +58,7 @@ pub fn applies_update_at_start(first_arg: Option<&str>) -> bool {
 
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
+    register_package_verifier();
     let first = std::env::args().nth(1);
     VelopackApp::build()
         .set_auto_apply_on_startup(applies_update_at_start(first.as_deref()))
@@ -237,6 +263,7 @@ pub fn takes_betas(switch_on: bool, this_version: &str) -> bool {
 }
 
 fn manager() -> Option<UpdateManager> {
+    register_package_verifier();
     let betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
     UpdateManager::new(GithubSource::new(REPO, None, betas), None, None).ok()
 }
@@ -276,6 +303,112 @@ pub fn deltas_are_the_smaller_download(deltas: &[u64], full: u64) -> bool {
 /// update. I don't want to update anything, until I do it myself."): the About page's "Check for updates" button downloaded what it
 /// found whatever "Download updates automatically" said. With that switch off a check now only looks. Blocking: call off the UI
 /// thread.
+struct TempVerifyDir(std::path::PathBuf);
+
+impl Drop for TempVerifyDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn subject_matches(sig: &rf_win::signature::Signature, expected: &str) -> bool {
+    let want = expected.trim();
+    sig.subject_dn.eq_ignore_ascii_case(want) || (!want.contains("=") && sig.signer.eq_ignore_ascii_case(want))
+}
+
+/// Verifies Authenticode trust, timestamp countersignature, optional pinned signer subject,
+/// and optional PE ProductName / ProductVersion metadata for a single PE file.
+pub fn verify_single_pe(
+    pe_path: &Path,
+    expected_subject: &str,
+    expected_product: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<(), String> {
+    let sigs = rf_win::signature::read(pe_path)
+        .ok_or_else(|| format!("{} has no embedded Authenticode signature", pe_path.display()))?;
+    if let Err(reason) = &sigs.verdict {
+        return Err(format!("{} failed WinVerifyTrust: {reason}", pe_path.display()));
+    }
+    let want_subject = expected_subject.trim();
+    let has_valid_sig = sigs.list.iter().any(|s| {
+        s.timestamp_ms.is_some() && (want_subject.is_empty() || subject_matches(s, want_subject))
+    });
+    if !has_valid_sig {
+        return Err(format!(
+            "{} signature missing required timestamp or subject mismatch (expected {:?})",
+            pe_path.display(),
+            want_subject
+        ));
+    }
+    if expected_product.is_some() || expected_version.is_some() {
+        let info = rf_win::pe::info(pe_path)
+            .ok_or_else(|| format!("{} is not a valid PE image", pe_path.display()))?;
+        if let Some(prod) = expected_product {
+            if info.product.as_deref() != Some(prod) {
+                return Err(format!(
+                    "{} ProductName mismatch: expected {:?}, got {:?}",
+                    pe_path.display(),
+                    prod,
+                    info.product
+                ));
+            }
+        }
+        if let Some(ver) = expected_version {
+            let want = ver.strip_prefix("v").unwrap_or(ver);
+            if info.product_version.as_deref() != Some(want) {
+                return Err(format!(
+                    "{} ProductVersion mismatch: expected {:?}, got {:?}",
+                    pe_path.display(),
+                    want,
+                    info.product_version
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extracts and verifies Authenticode + PE metadata for all required binaries in a .nupkg.
+pub fn verify_nupkg_pes(nupkg: &Path, expected_version: &str) -> Result<(), String> {
+    if RF_SIGNER_SUBJECT.trim().is_empty() {
+        return Err("unsigned channel".to_string());
+    }
+    let bundle = velopack::bundle::load_bundle_from_file(nupkg)
+        .map_err(|e| format!("failed to open package {}: {e}", nupkg.display()))?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = TempVerifyDir(std::env::temp_dir().join(format!("rf-pe-verify-{}-{n}", std::process::id())));
+    std::fs::create_dir_all(&tmp.0)
+        .map_err(|e| format!("failed to create temp dir: {e}"))?;
+
+    const REQUIRED_PES: [(&str, bool); 5] = [
+        ("rustyfiles.exe", true),
+        ("directlook.exe", true),
+        ("rustyfiles-shellguard.exe", true),
+        ("rustyfiles_dialog.dll", true),
+        ("Squirrel.exe", false),
+    ];
+
+    for (pe_name, is_ours) in REQUIRED_PES {
+        let dest = tmp.0.join(pe_name);
+        bundle
+            .extract_zip_predicate_to_path(
+                |entry| {
+                    let base = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
+                    base.eq_ignore_ascii_case(pe_name)
+                },
+                &dest,
+            )
+            .map_err(|e| format!("missing or unreadable {pe_name} in package: {e}"))?;
+        if is_ours {
+            verify_single_pe(&dest, RF_SIGNER_SUBJECT, Some("rustyfiles"), Some(expected_version))?;
+        } else {
+            verify_single_pe(&dest, RF_SQUIRREL_SUBJECT, None, None)?;
+        }
+    }
+    Ok(())
+}
+
 /// Rejects update metadata when any asset to download lacks a SHA-256 checksum.
 pub fn validate_update_checksums(info: &UpdateInfo) -> Result<(), String> {
     if info.TargetFullRelease.SHA256.trim().is_empty() {
@@ -655,6 +788,54 @@ mod important_tests {
             ..Default::default()
         });
         assert!(super::validate_update_checksums(&info).is_err());
+
+    #[test]
+    fn unsigned_pe_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("rf-pe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("unsigned.exe");
+        std::fs::write(&f, b"MZ not signed").unwrap();
+        let res = super::verify_single_pe(&f, "CN=Test", Some("rustyfiles"), Some("1.0.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn notepad_with_wrong_subject_is_rejected() {
+        let notepad = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
+        if !notepad.exists() {
+            return;
+        }
+        let res = super::verify_single_pe(notepad, "CN=Not Microsoft At All", None, None);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn microsoft_pe_with_matching_subject_and_metadata_is_accepted() {
+        let candidates = [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ];
+        for c in candidates {
+            let p = std::path::Path::new(c);
+            if let Some(sigs) = rf_win::signature::read(p) {
+                if sigs.verdict.is_ok() {
+                    if let Some(sig) = sigs.list.iter().find(|s| s.timestamp_ms.is_some() && !s.subject_dn.is_empty()) {
+                        let info = rf_win::pe::info(p).unwrap();
+                        let res = super::verify_single_pe(
+                            p,
+                            &sig.subject_dn,
+                            info.product.as_deref(),
+                            info.product_version.as_deref(),
+                        );
+                        assert!(res.is_ok(), "failed for {c}: {res:?}");
+                        return;
+                    }
+                }
+            }
+        }
+    }
     }
     }
 }

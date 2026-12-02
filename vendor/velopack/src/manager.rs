@@ -415,6 +415,10 @@ impl UpdateManager {
             // rustyfiles: verify checksum before trusting an already-present package; delete and re-download once if corrupt.
             match self.verify_package_checksum(&final_target_file, &update.TargetFullRelease) {
                 Ok(()) => {
+                    if let Err(e) = run_package_verifier(&final_target_file, &update.TargetFullRelease) {
+                        let _ = fs::remove_file(&final_target_file);
+                        return Err(e);
+                    }
                     info!("Package already exists on disk and passed checksum, skipping download: {:?}", final_target_file);
                     return Ok(());
                 }
@@ -463,6 +467,12 @@ impl UpdateManager {
                 .download_release_entry(&update.TargetFullRelease, &partial_file, progress)?;
             self.verify_package_checksum(&partial_file, &update.TargetFullRelease)?;
             info!("Successfully downloaded file: '{:?}'", partial_file);
+        }
+
+        if let Err(e) = run_package_verifier(&partial_file, &update.TargetFullRelease) {
+            let _ = fs::remove_file(&partial_file);
+            let _ = fs::remove_file(&final_target_file);
+            return Err(e);
         }
 
         info!("Renaming partial file to final target: '{:?}'", final_target_file);
@@ -704,6 +714,24 @@ pub(crate) fn local_path_to_asset(manifest: &Manifest, path: &Path) -> VelopackA
         NotesMarkdown: manifest.release_notes.clone(),
         NotesHtml: manifest.release_notes_html.clone(),
     }
+}
+
+type PackageVerifier = Box<dyn Fn(&Path, &VelopackAsset) -> Result<(), String> + Send + Sync>;
+static PACKAGE_VERIFIER: std::sync::OnceLock<PackageVerifier> = std::sync::OnceLock::new();
+
+/// Registers a one-time callback invoked after checksum verification and before renaming or extracting a package.
+pub fn set_package_verifier<F>(verifier: F)
+where
+    F: Fn(&Path, &VelopackAsset) -> Result<(), String> + Send + Sync + 'static,
+{
+    let _ = PACKAGE_VERIFIER.set(Box::new(verifier));
+}
+
+fn run_package_verifier(file: &Path, asset: &VelopackAsset) -> Result<(), Error> {
+    if let Some(verifier) = PACKAGE_VERIFIER.get() {
+        verifier(file, asset).map_err(|reason| Error::InvalidPackage(format!("Package verification failed for {}: {}", asset.FileName, reason)))?;
+    }
+    Ok(())
 }
 
 /// Verifies file size and SHA256 checksum for an asset (refusing SHA1 fallback).

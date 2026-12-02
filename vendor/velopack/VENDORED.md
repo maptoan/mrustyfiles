@@ -16,3 +16,5 @@ passed on into the overall progress (0-70 %) instead of `None`. A single delta s
 line (a Discord report: "stuck at 0% for ~10 minutes, then suddenly ready").
 
 The third change, in `src/manager.rs` (`verify_package_checksum`, `download_updates`, `download_and_apply_delta_updates`): SHA-1 fallback is removed (`asset.SHA256` is required); an existing package on disk is verified with `verify_package_checksum` before returning `Ok` (deleted and re-downloaded once if corrupt); and the full package reconstructed from delta patches is verified with `verify_package_checksum` before renaming or extracting `Squirrel.exe`.
+
+The fourth change, in `src/manager.rs` (`set_package_verifier`, `run_package_verifier`, `download_updates`): adds a one-time static package verification hook invoked after `verify_package_checksum` succeeds and before renaming `.partial` to `.nupkg` or extracting `Squirrel.exe`. If the hook returns an error, both `.partial` and `.nupkg` are removed.
