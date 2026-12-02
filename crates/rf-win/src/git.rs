@@ -3,12 +3,16 @@
 //! instead of linking libgit2: no extra binary size, and identical results to the command line
 //! (ignore rules, submodules, sparse checkout, ...). Blocking: call off the UI thread.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
+use sha2::{Digest, Sha256};
 
 use crate::git_program;
 
@@ -116,8 +120,239 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
 /// showed four ways past a reading of our own (a section name in capitals, `[FILTER "x"]`; a `.git` FILE pointing at the real folder;
 /// filters in a file the config includes; a filter whose name holds `=`, which `-c` cannot name). A filter `-c` cannot switch off, or a
 /// config that cannot be read, makes the command refuse to run (see [`REFUSE`]).
+const MAX_CONFIG_READ: usize = 1024 * 1024;
+const MAX_GIT_OUTPUT: usize = 16 * 1024 * 1024;
+const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Redacts `://user:password@` credentials from Git stderr or URLs before showing them in the UI.
+pub fn redact_credentials(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while let Some(rel) = s[i..].find("://") {
+        let scheme_end = i + rel + 3;
+        out.push_str(&s[i..scheme_end]);
+        let rest = &s[scheme_end..];
+        let auth_end = rest
+            .find(['/', '\\', ' ', '\t', '\r', '\n', char::from(39), '"', ')'])
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            let userinfo = &authority[..at];
+            if let Some(colon) = userinfo.find(':') {
+                out.push_str(&userinfo[..colon]);
+                out.push_str(&authority[at..]);
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+        i = scheme_end + auth_end;
+    }
+    out.push_str(&s[i..]);
+    out
+}
+
+fn read_capped_text(path: &Path) -> Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    f.by_ref().take((MAX_CONFIG_READ + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > MAX_CONFIG_READ {
+        buf.truncate(MAX_CONFIG_READ);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn is_unc_path(raw: &str) -> bool {
+    let s = raw.trim().trim_matches('"');
+    let s = s.trim_matches(char::from(39));
+    if s.starts_with(r"\\") || s.starts_with("//") {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") || lower.starts_with(r"\\.\unc\") || lower.starts_with("//?/unc/") || lower.starts_with("//./unc/") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("file://") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
+    false
+}
+
+fn unquote_git_config_val(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    s.trim_matches(char::from(39)).to_string()
+}
+
+fn strip_ini_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if c == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && (c == '#' || c == ';') {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn scan_config_for_unc(path: &Path) -> Result<()> {
+    let Ok(text) = read_capped_text(path) else {
+        return Ok(());
+    };
+    let mut in_include_section = false;
+    for line in text.lines() {
+        let line = strip_ini_comment(line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let sec = line[1..line.len() - 1].trim();
+            let sec_name = sec.split([' ', '\t', '"']).next().unwrap_or("");
+            in_include_section = sec_name.eq_ignore_ascii_case("include") || sec_name.eq_ignore_ascii_case("includeIf");
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let is_include_path = (in_include_section && key.eq_ignore_ascii_case("path"))
+            || key.eq_ignore_ascii_case("include.path")
+            || (key.to_ascii_lowercase().starts_with("includeif.") && key.to_ascii_lowercase().ends_with(".path"));
+        if !is_include_path {
+            continue;
+        }
+        let unquoted = unquote_git_config_val(val);
+        if is_unc_path(val) || is_unc_path(&unquoted) {
+            bail!("UNC yolu içeren Git yapılandırması reddedildi ({}): {}", path.display(), unquoted);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_gitdirs_fs(root: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    let dot_git = root.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+        return Ok(None);
+    };
+    let gitdir = if meta.is_dir() {
+        dot_git
+    } else if meta.is_file() {
+        let content = read_capped_text(&dot_git)?;
+        let Some(raw) = content.lines().find_map(|l| {
+            let t = l.trim();
+            t.get(..7)
+                .filter(|p| p.eq_ignore_ascii_case("gitdir:"))
+                .map(|_| t[7..].trim())
+        }) else {
+            return Ok(None);
+        };
+        if is_unc_path(raw) {
+            bail!("UNC yolu içeren .git dosyası reddedildi ({}): {raw}", dot_git.display());
+        }
+        let p = Path::new(raw);
+        if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
+    } else {
+        return Ok(None);
+    };
+
+    let commondir_file = gitdir.join("commondir");
+    let commondir = if commondir_file.is_file() {
+        let raw = read_capped_text(&commondir_file)?;
+        let rel = raw.trim();
+        if is_unc_path(rel) {
+            bail!("UNC yolu içeren commondir dosyası reddedildi ({}): {rel}", commondir_file.display());
+        }
+        let p = Path::new(rel);
+        if p.is_absolute() { p.to_path_buf() } else { gitdir.join(p) }
+    } else {
+        gitdir.clone()
+    };
+    Ok(Some((gitdir, commondir)))
+}
+
+/// Scans `.git`, `<gitdir>/config`, `config.worktree`, `<commondir>/config`, and `objects/info/alternates`
+/// for UNC paths (`\\`, `//`, `\\?\UNC\`) before running Git commands on `root`.
+///
+/// Trade-off: text-based INI scanning accepts rare false positives (e.g. unusual strings in `[include]`)
+/// to fail closed against unintended SMB connections when `--includes` runs; exotic Git config escapes
+/// or env-var-expanded UNC paths remain a known mitigation boundary.
+pub fn check_unc_includes(root: &Path) -> Result<()> {
+    let Some((gitdir, commondir)) = resolve_gitdirs_fs(root)? else {
+        return Ok(());
+    };
+    for cfg in [gitdir.join("config"), gitdir.join("config.worktree"), commondir.join("config")] {
+        if cfg.is_file() {
+            scan_config_for_unc(&cfg)?;
+        }
+    }
+    for alt in [gitdir.join("objects/info/alternates"), commondir.join("objects/info/alternates")] {
+        if alt.is_file() {
+            let Ok(text) = read_capped_text(&alt) else { continue };
+            for line in text.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if is_unc_path(t) {
+                    bail!("UNC yolu içeren alternates dosyası reddedildi ({}): {t}", alt.display());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn worktree_config_enabled(root: &Path) -> Option<bool> {
+    let mut c = git_program::command();
+    c.args(["-c", "core.fsmonitor=false", "config", "--local", "--bool", "--get", "extensions.worktreeConfig"])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = output(&mut c).ok()?;
+    if out.status.success() {
+        return Some(String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("true"));
+    }
+    if out.status.code() == Some(1) && out.stdout.is_empty() {
+        return Some(false);
+    }
+    None
+}
+
 fn neutralize_repo_programs(c: &mut Command, root: &Path) {
-    c.args(["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]);
+    c.args([
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
+        "-c", "log.showSignature=false",
+        "-c", "protocol.ext.allow=never",
+    ]);
     // (a submodule's status is read by a Git run inside it, with ITS config)
     c.args(["-c", "status.submoduleSummary=false", "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all"]);
     match repo_filters(root) {
@@ -139,21 +374,31 @@ fn neutralize_repo_programs(c: &mut Command, root: &Path) {
 /// a repository we cannot make safe gets instead of its command.
 const REFUSE: &str = "--rustyfiles-refuses-this-repository";
 
-/// The names of the filters the repository's own config (and what it includes) defines, as Git reads them; `None` when one cannot be
-/// switched off by `-c` (its name holds `=` or a character no key may have) or the config cannot be read.
+/// The names of the filters the repository's own config (local + worktree when enabled, and what it includes) defines,
+/// as Git reads them; `None` when one cannot be switched off by `-c` or the config cannot be read.
 fn repo_filters(root: &Path) -> Option<Vec<String>> {
-    let mut c = git_program::command();
-    c.args(["-c", "core.fsmonitor=false", "config", "--local", "--includes", "--list", "-z", "--name-only"])
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    let out = output(&mut c).ok()?;
-    // (an empty config: exit code 1 and nothing printed)
-    if !out.status.success() && !out.stdout.is_empty() {
-        return None;
+    check_unc_includes(root).ok()?;
+    let wt_enabled = worktree_config_enabled(root)?;
+    let mut all_names: Vec<String> = Vec::new();
+    let scopes: &[&str] = if wt_enabled { &["--local", "--worktree"] } else { &["--local"] };
+    for scope in scopes {
+        let mut c = git_program::command();
+        c.args(["-c", "core.fsmonitor=false", "config", scope, "--includes", "--list", "-z", "--name-only"])
+            .current_dir(root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let out = output(&mut c).ok()?;
+        if !out.status.success() && (out.status.code() != Some(1) || !out.stdout.is_empty()) {
+            return None;
+        }
+        for name in filter_names(&String::from_utf8_lossy(&out.stdout))? {
+            if !all_names.iter().any(|n| n == &name) {
+                all_names.push(name);
+            }
+        }
     }
-    filter_names(&String::from_utf8_lossy(&out.stdout))
+    Some(all_names)
 }
 
 /// The filter names among `git config --list -z --name-only`'s keys (`filter.<name>.<key>`, the name keeping its case and its dots).
@@ -175,8 +420,186 @@ fn filter_names(listed: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoInspection {
+    pub canonical_root: PathBuf,
+    pub inspect_hash: String,
+    pub findings: Vec<String>,
+}
+
+impl RepoInspection {
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+static TRUSTED_REPOS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn canonical_key(root: &Path) -> String {
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    canon.to_string_lossy().to_ascii_lowercase()
+}
+
+pub fn set_trusted_repos(entries: &[(String, String)]) {
+    let mut guard = TRUSTED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.clear();
+    for (root, hash) in entries {
+        map.insert(root.to_ascii_lowercase(), hash.clone());
+    }
+}
+
+pub fn trust_repo(root: &Path, inspect_hash: &str) {
+    let key = canonical_key(root);
+    let mut guard = TRUSTED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(HashMap::new).insert(key, inspect_hash.to_string());
+}
+
+pub fn is_repo_trusted(root: &Path, inspect_hash: &str) -> bool {
+    let key = canonical_key(root);
+    let guard = TRUSTED_REPOS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(&key)).is_some_and(|h| h == inspect_hash)
+}
+
+fn is_watched_program_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    if matches!(
+        k.as_str(),
+        "core.sshcommand"
+            | "core.gitproxy"
+            | "credential.helper"
+            | "core.askpass"
+            | "core.hookspath"
+            | "gpg.program"
+            | "uploadpack.packobjectshook"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = k.split('.').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let (sec, var) = (parts[0], parts[parts.len() - 1]);
+    matches!(
+        (sec, var),
+        ("remote", "proxy")
+            | ("credential", "helper")
+            | ("gpg", "program")
+            | ("merge", "driver")
+            | ("diff", "command")
+            | ("diff", "textconv")
+            | ("filter", "clean")
+            | ("filter", "smudge")
+            | ("filter", "process")
+    )
+}
+
+pub fn inspect_repo_programs(root: &Path) -> Result<RepoInspection> {
+    check_unc_includes(root)?;
+    let wt_enabled = worktree_config_enabled(root).ok_or_else(|| anyhow::anyhow!("extensions.worktreeConfig okunamadı"))?;
+    let scopes: &[&str] = if wt_enabled { &["--local", "--worktree"] } else { &["--local"] };
+
+    let mut config_findings: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut hooks_path_val: Option<String> = None;
+
+    for scope in scopes {
+        let mut c = git_program::command();
+        c.args(["-c", "core.fsmonitor=false", "config", scope, "--includes", "--list", "-z"])
+            .current_dir(root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let out = output(&mut c).map_err(spawn_err)?;
+        if !out.status.success() && (out.status.code() != Some(1) || !out.stdout.is_empty()) {
+            bail!("Depo yapılandırması okunamadı");
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for entry in text.split(char::from(0)).filter(|e| !e.is_empty()) {
+            let (key, val) = entry.split_once(char::from(10)).unwrap_or((entry, ""));
+            if is_watched_program_key(key) {
+                if key.eq_ignore_ascii_case("core.hookspath") {
+                    hooks_path_val = Some(val.to_string());
+                }
+                config_findings.insert((key.to_string(), val.to_string()));
+            }
+        }
+    }
+
+    let mut hook_meta: Vec<(String, u64, u128)> = Vec::new();
+    let mut findings: Vec<String> = config_findings
+        .iter()
+        .map(|(k, v)| if v.is_empty() { k.clone() } else { format!("{k} = {v}") })
+        .collect();
+
+    if let Some((_gitdir, commondir)) = resolve_gitdirs_fs(root)? {
+        let hooks_dir = match hooks_path_val.as_deref() {
+            Some(hp) => {
+                let p = Path::new(hp);
+                if p.is_absolute() {
+                    Some(p.to_path_buf())
+                } else {
+                    findings.push(format!("core.hooksPath (relative): {hp}"));
+                    None
+                }
+            }
+            None => Some(commondir.join("hooks")),
+        };
+        if let Some(dir) = hooks_dir
+            && let Ok(entries) = std::fs::read_dir(&dir)
+        {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.to_ascii_lowercase().ends_with(".sample") {
+                    continue;
+                }
+                let Ok(meta) = ent.metadata() else { continue };
+                if meta.is_dir() {
+                    continue;
+                }
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                hook_meta.push((name, meta.len(), mtime));
+            }
+        }
+    }
+    hook_meta.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, _, _) in &hook_meta {
+        findings.push(format!("hook: {name}"));
+    }
+
+    let mut hasher = Sha256::new();
+    for (k, v) in &config_findings {
+        hasher.update(b"C:");
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\0");
+    }
+    if let Some(hp) = &hooks_path_val {
+        hasher.update(b"HP:");
+        hasher.update(hp.as_bytes());
+        hasher.update(b"\0");
+    }
+    for (name, size, mtime) in &hook_meta {
+        hasher.update(b"H:");
+        hasher.update(name.as_bytes());
+        hasher.update(b":");
+        hasher.update(size.to_le_bytes());
+        hasher.update(mtime.to_le_bytes());
+        hasher.update(b"\0");
+    }
+    let inspect_hash = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    Ok(RepoInspection { canonical_root, inspect_hash, findings })
+}
+
 /// A Git command (the program is the one chosen in Settings). Run it with [`output`] or [`spawn`].
-fn git_cmd(root: &Path) -> Command {
+fn git_cmd(root: &Path) -> Result<Command> {
+    check_unc_includes(root)?;
     let mut c = git_program::command();
     neutralize_repo_programs(&mut c, root);
     c.arg("--no-optional-locks")
@@ -185,12 +608,61 @@ fn git_cmd(root: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
-    c
+    Ok(c)
+}
+
+/// Active Git command: verifies `inspect_repo_programs(root)` is clean or trusted, keeps `log.showSignature=false`
+/// and transport blocking (`protocol.ext.allow=never`), and allows configured `filter.*` (such as Git LFS).
+fn git_cmd_active(root: &Path) -> Result<Command> {
+    let insp = inspect_repo_programs(root)?;
+    if !insp.is_clean() && !is_repo_trusted(&insp.canonical_root, &insp.inspect_hash) {
+        bail!("Bu depodaki programlar/kancalar henüz güvenilir olarak onaylanmadı");
+    }
+    let mut c = git_program::command();
+    c.args(["-c", "log.showSignature=false", "-c", "protocol.ext.allow=never", "--no-optional-locks"])
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    Ok(c)
+}
+
+fn read_pipe_capped(mut pipe: impl Read) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = pipe.by_ref().take((MAX_GIT_OUTPUT + 1) as u64).read_to_end(&mut buf);
+    if buf.len() > MAX_GIT_OUTPUT {
+        buf.truncate(MAX_GIT_OUTPUT);
+    }
+    buf
 }
 
 fn output(c: &mut Command) -> std::io::Result<Output> {
     git_program::check(c)?;
-    c.output()
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+    let out_pipe = child.stdout.take().expect("stdout piped");
+    let err_pipe = child.stderr.take().expect("stderr piped");
+    let out_t = std::thread::spawn(move || read_pipe_capped(out_pipe));
+    let err_t = std::thread::spawn(move || read_pipe_capped(err_pipe));
+
+    let deadline = Instant::now() + GIT_CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait()? {
+            Some(s) => break s,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_t.join();
+                let _ = err_t.join();
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "git command timed out"));
+            }
+            None => std::thread::sleep(Duration::from_millis(15)),
+        }
+    };
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    Ok(Output { status, stdout, stderr })
 }
 
 fn spawn(c: &mut Command) -> std::io::Result<Child> {
@@ -201,9 +673,12 @@ fn spawn(c: &mut Command) -> std::io::Result<Child> {
 /// Runs `git status` for the repository at `repo_root` (use [`repo_root`] to find it).
 /// Errors when git is not installed or the command fails.
 pub fn status(repo_root: &Path) -> Result<GitStatus> {
-    let out = run_git(repo_root, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignored=traditional"])?;
+    let out = run_git(
+        repo_root,
+        &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignored=traditional", "--ignore-submodules=all"],
+    )?;
     if !out.status.success() {
-        bail!("git status başarısız: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("git status başarısız: {}", redact_credentials(String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(parse_porcelain_v2(repo_root, &out.stdout))
 }
@@ -430,7 +905,13 @@ fn spawn_err(e: std::io::Error) -> anyhow::Error {
 
 /// Runs git and returns the raw output (even on a non-zero exit).
 fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
-    output(git_cmd(root).args(args)).map_err(spawn_err)
+    let mut c = git_cmd(root)?;
+    output(c.args(args)).map_err(spawn_err)
+}
+
+fn run_git_active(root: &Path, args: &[&str]) -> Result<Output> {
+    let mut c = git_cmd_active(root)?;
+    output(c.args(args)).map_err(spawn_err)
 }
 
 /// Runs git and returns stdout; on failure bails with `what: <stderr>`.
@@ -438,12 +919,16 @@ fn git_text(root: &Path, args: &[&str], what: &str) -> Result<String> {
     text_of(run_git(root, args)?, what)
 }
 
+fn git_text_active(root: &Path, args: &[&str], what: &str) -> Result<String> {
+    text_of(run_git_active(root, args)?, what)
+}
+
 /// What git printed; on failure bails with `what: <stderr>`.
 fn text_of(out: Output, what: &str) -> Result<String> {
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let err = if err.trim().is_empty() { String::from_utf8_lossy(&out.stdout) } else { err };
-        bail!("{what}: {}", err.trim());
+        bail!("{what}: {}", redact_credentials(err.trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -558,18 +1043,25 @@ fn switch_to(root: &Path, target: &Target, force: bool) -> Result<()> {
         args.push("--force");
     }
     match target {
-        Target::Local(n) => args.push(n),
+        Target::Local(n) => {
+            if n.starts_with('-') {
+                bail!("Geçersiz dal adı: {n}");
+            }
+            args.extend(["--", n]);
+        }
         Target::Track(r) => {
-            args.push("--track");
-            args.push(r);
+            if r.starts_with('-') {
+                bail!("Geçersiz dal adı: {r}");
+            }
+            args.extend(["--track", "--", r]);
         }
     }
-    let out = run_git(root, &args)?;
+    let out = run_git_active(root, &args)?;
     if out.status.success() {
         return Ok(());
     }
-    let err = String::from_utf8_lossy(&out.stderr);
-    let err = err.trim();
+    let raw_err = String::from_utf8_lossy(&out.stderr);
+    let err = redact_credentials(raw_err.trim());
     if err.contains("overwritten") || err.contains("would be lost") {
         bail!("Dal değiştirilemedi: yerel değişiklikler çakışıyor. Değişiklikleri saklayın ya da atın.\n{err}");
     }
@@ -586,7 +1078,7 @@ pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
         CheckoutMode::Stash => {
             let dirty = !git_text(root, &["status", "--porcelain"], "git status başarısız")?.trim().is_empty();
             if dirty {
-                git_text(
+                git_text_active(
                     root,
                     &["stash", "push", "--include-untracked", "-m", "rustyfiles checkout"],
                     "Değişiklikler stash'e alınamadı",
@@ -594,12 +1086,12 @@ pub fn checkout(root: &Path, branch: &str, mode: CheckoutMode) -> Result<()> {
             }
             if let Err(e) = switch_to(root, &target, false) {
                 if dirty {
-                    let _ = run_git(root, &["stash", "pop"]);
+                    let _ = run_git_active(root, &["stash", "pop"]);
                 }
                 return Err(e);
             }
             if dirty {
-                git_text(
+                git_text_active(
                     root,
                     &["stash", "pop"],
                     "Dal değiştirildi ama saklanan değişiklikler geri uygulanamadı (git stash listesinde duruyor)",
@@ -657,13 +1149,16 @@ fn flush_line(cur: &mut Vec<u8>, kept: &mut Vec<String>, cb: &mut dyn FnMut(&str
     if cur.is_empty() {
         return;
     }
-    let line = String::from_utf8_lossy(cur).trim().to_string();
+    let line = redact_credentials(String::from_utf8_lossy(cur).trim());
     cur.clear();
     if line.is_empty() {
         return;
     }
     cb(&line);
     if !is_progress_line(&line) {
+        if kept.len() >= 64 {
+            kept.remove(0);
+        }
         kept.push(line);
     }
 }
@@ -683,11 +1178,7 @@ fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = spawn(&mut cmd).map_err(spawn_err)?;
     let mut stdout = child.stdout.take().expect("stdout piped");
-    let out_thread = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = stdout.read_to_end(&mut v);
-        v
-    });
+    let out_thread = std::thread::spawn(move || read_pipe_capped(stdout));
     let mut stderr = child.stderr.take().expect("stderr piped");
     let mut kept: Vec<String> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
@@ -699,7 +1190,7 @@ fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)
                 for &b in &buf[..n] {
                     if b == b'\r' || b == b'\n' {
                         flush_line(&mut cur, &mut kept, on_progress);
-                    } else {
+                    } else if cur.len() < 64 * 1024 {
                         cur.push(b);
                     }
                 }
@@ -721,13 +1212,13 @@ fn run_streaming(mut cmd: Command, what: &str, on_progress: &mut dyn FnMut(&str)
     let mut msg = tail(kept);
     if msg.is_empty() {
         let stdout_lines: Vec<String> =
-            String::from_utf8_lossy(&out_bytes).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+            String::from_utf8_lossy(&out_bytes).lines().map(str::trim).filter(|l| !l.is_empty()).map(redact_credentials).collect();
         msg = tail(stdout_lines);
     }
     if msg.is_empty() {
         msg = format!("çıkış kodu {}", status.code().unwrap_or(-1));
     }
-    bail!("{what} başarısız: {msg}")
+    bail!("{what} başarısız: {}", redact_credentials(&msg))
 }
 
 fn remotes(root: &Path) -> Result<Vec<String>> {
@@ -768,10 +1259,63 @@ fn upstream_of(root: &Path, branch: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Checks whether a remote URL is safe to pass to `git clone` / `git remote` (blocks transport helpers like
+/// `ext::`, `fd::`, `xyz::`, option injection, control chars, and `ssh://`/`git://` hosts starting with `-`).
+pub fn is_safe_remote_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with(char::from(45)) || url.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let before_slash = url.split(char::from(47)).next().unwrap_or(url);
+    if before_slash.contains("::") {
+        return false;
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let sl = scheme.to_ascii_lowercase();
+        if !matches!(sl.as_str(), "https" | "http" | "ssh" | "git" | "file") {
+            return false;
+        }
+        if rest.is_empty() {
+            return false;
+        }
+        if sl == "file" {
+            return true;
+        }
+        let authority = rest.split([char::from(47), char::from(63), char::from(35)]).next().unwrap_or("");
+        if authority.is_empty() || authority.starts_with(char::from(45)) {
+            return false;
+        }
+        if sl == "ssh" || sl == "git" {
+            let host = authority.rsplit_once(char::from(64)).map(|(_, h)| h).unwrap_or(authority);
+            if host.is_empty() || host.starts_with(char::from(45)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let b = url.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b":"[0] && (b[2] == b"\\"[0] || b[2] == b"/"[0]) {
+        return true;
+    }
+    if let Some(colon) = url.find(char::from(58)) {
+        let first_sep = url.find([char::from(47), char::from(92)]).unwrap_or(usize::MAX);
+        if colon < first_sep {
+            let (left, path) = url.split_at(colon);
+            let path = &path[1..];
+            if path.is_empty() {
+                return false;
+            }
+            let host = left.rsplit_once(char::from(64)).map(|(_, h)| h).unwrap_or(left);
+            return !host.is_empty() && !host.starts_with(char::from(45));
+        }
+    }
+    true
+}
+
 /// `git fetch --all --prune` with live progress lines.
 pub fn fetch(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     require_remote(root)?;
-    let mut c = git_cmd(root);
+    let mut c = git_cmd_active(root)?;
     c.args(["fetch", "--all", "--prune", "--progress"]);
     run_streaming(c, "git fetch", on_progress)
 }
@@ -785,8 +1329,8 @@ pub fn pull(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     if upstream_of(root, &branch).is_none() {
         bail!("'{branch}' dalının izlediği bir uzak dal yok");
     }
-    let mut c = git_cmd(root);
     let has_rebase_cfg = run_git(root, &["config", "--get", "pull.rebase"]).map(|o| o.status.success()).unwrap_or(false);
+    let mut c = git_cmd_active(root)?;
     if !has_rebase_cfg {
         c.args(["-c", "pull.rebase=false"]);
     }
@@ -801,11 +1345,18 @@ pub fn push(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
     let Some(branch) = current_branch(root) else {
         bail!("Ayrık HEAD durumunda gönderilemez");
     };
-    let mut c = git_cmd(root);
+    if branch.starts_with(char::from(45)) {
+        bail!("Geçersiz dal adı: {branch}");
+    }
+    let mut c = git_cmd_active(root)?;
     c.args(["push", "--progress"]);
     if upstream_of(root, &branch).is_none() {
         let remote = remotes.iter().find(|r| *r == "origin").unwrap_or(&remotes[0]);
-        c.args(["-u", remote, &branch]);
+        if remote.starts_with(char::from(45)) {
+            bail!("Geçersiz uzak depo adı: {remote}");
+        }
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        c.args(["-u", "--", remote, &refspec]);
     }
     run_streaming(c, "git push", on_progress)
 }
@@ -825,10 +1376,13 @@ pub fn sync(root: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<()> {
 pub fn remote_url(root: &Path) -> Option<String> {
     let r = remotes(root).ok()?;
     let name = r.iter().find(|n| *n == "origin").or_else(|| r.first())?;
+    if name.starts_with(char::from(45)) {
+        return None;
+    }
     let out = if git_program::may_use_shell() {
         run_git(root, &["config", "--get", &format!("remote.{name}.url")])
     } else {
-        run_git(root, &["remote", "get-url", name])
+        run_git(root, &["remote", "get-url", "--", name])
     };
     let out = out.ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -841,8 +1395,7 @@ pub fn connect_remote(root: &Path, url: &str) -> Result<()> {
     if url.is_empty() {
         bail!("Depo adresi boş");
     }
-    // (an address is never an option of `git remote`: a private security report)
-    if url.starts_with('-') {
+    if !is_safe_remote_url(url) {
         bail!("Depo adresi geçersiz");
     }
     let verb = if remotes(root)?.iter().any(|r| r == "origin") { "set-url" } else { "add" };
@@ -863,13 +1416,13 @@ pub fn commit_all(root: &Path, message: &str) -> Result<()> {
     if !has_changes(root) {
         bail!("Kaydedilecek değişiklik yok");
     }
-    git_text(root, &["add", "-A"], "Değişiklikler eklenemedi")?;
+    git_text_active(root, &["add", "-A"], "Değişiklikler eklenemedi")?;
     const FAILED: &str = "Kaydedilemedi";
     if !git_program::is_chosen() {
-        return git_text(root, &["commit", "-q", "-m", message], FAILED).map(|_| ());
+        return git_text_active(root, &["commit", "-q", "-m", message], FAILED).map(|_| ());
     }
     // A chosen program is handed the message on its input: as an argument it may meet a shell (see `git_program`).
-    let mut c = git_cmd(root);
+    let mut c = git_cmd_active(root)?;
     c.args(["commit", "-q", "-F", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = spawn(&mut c).map_err(spawn_err)?;
     let mut stdin = child.stdin.take().expect("stdin piped");
@@ -889,18 +1442,54 @@ pub fn init(dir: &Path) -> Result<()> {
 
 /// Clones `url` into a new folder under `dest_parent` (named after the repository) and returns
 /// that folder.
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name.split(char::from(46)).next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+fn safe_clone_dir_name(url: &str) -> Result<String> {
+    let trimmed = url.trim().trim_end_matches([char::from(47), char::from(92)]);
+    let is_root_url = trimmed.is_empty()
+        || trimmed.ends_with(char::from(58))
+        || trimmed.split_once("://").is_some_and(|(_, rest)| !rest.contains([char::from(47), char::from(92)]));
+    let last = trimmed.rsplit([char::from(47), char::from(92), char::from(58)]).next().unwrap_or("");
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    if name.is_empty() {
+        if is_root_url {
+            return Ok("repo".to_string());
+        }
+        bail!("Geçersiz hedef klasör adı");
+    }
+    if name == "."
+        || name == ".."
+        || name.ends_with(char::from(46))
+        || name.ends_with(char::from(32))
+        || is_windows_device_name(name)
+        || name.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        bail!("Geçersiz hedef klasör adı: {name}");
+    }
+    Ok(name.to_string())
+}
+
 pub fn clone(url: &str, dest_parent: &Path, on_progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     let url = url.trim();
     if url.is_empty() {
         bail!("Depo adresi boş");
     }
-    let last = url.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
-    let name = last.strip_suffix(".git").unwrap_or(last);
-    let name = if name.is_empty() { "repo" } else { name };
+    if !is_safe_remote_url(url) {
+        bail!("Depo adresi geçersiz");
+    }
+    let name = safe_clone_dir_name(url)?;
     std::fs::create_dir_all(dest_parent).map_err(|e| anyhow::Error::new(e).context("Hedef klasör oluşturulamadı"))?;
-    let mut c = git_cmd(dest_parent);
+    let mut c = git_cmd(dest_parent)?;
     // (a repository named "remote" is one wslgit would take for a command, see `git_program`; "./remote" is not)
-    let dest = if git_program::may_use_shell() { format!("./{name}") } else { name.to_string() };
+    let dest = if git_program::may_use_shell() { format!("./{name}") } else { name.clone() };
     c.args(["clone", "--progress", "--", url, &dest]);
     run_streaming(c, "git clone", on_progress)?;
     Ok(dest_parent.join(name))
@@ -920,7 +1509,7 @@ pub struct Commit {
 
 /// `git log -1` for `path` (or HEAD when `None`). `None` when there is no such commit.
 pub fn last_commit(root: &Path, path: Option<&Path>) -> Option<Commit> {
-    let mut c = git_cmd(root);
+    let mut c = git_cmd(root).ok()?;
     c.args(["log", "-1", "--format=%h%x00%s%x00%an%x00%ct"]);
     if let Some(p) = path {
         c.arg("--").arg(p);
@@ -951,7 +1540,7 @@ pub fn last_commits_of_children(root: &Path, dir: &Path, names: &[String], max_c
     if wanted.is_empty() {
         return out;
     }
-    let mut c = git_cmd(root);
+    let Ok(mut c) = git_cmd(root) else { return out };
     c.args(["-c", "core.quotepath=false", "log", "--no-renames", "--name-only", "--format=%x01%h%x1f%s%x1f%an%x1f%ct", "--"])
         .arg(if rel.is_empty() { ".".to_string() } else { rel.clone() })
         .stdout(Stdio::piped())
@@ -1586,5 +2175,255 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert_eq!(got.len(), 2);
         assert_eq!(rel_inside(Path::new(r"C:\r"), Path::new(r"c:\R\a\b")).as_deref(), Some("a/b"));
         assert_eq!(rel_inside(Path::new(r"C:\r"), Path::new(r"C:\rx")), None);
+    }
+
+    #[test]
+    fn dk_p2a_12_bare_repo_push_switch_and_worktree_config() {
+        let Some(fx) = fixture("dk-p2a-12") else { return };
+        let repo = &fx.repo;
+        assert_eq!(worktree_config_enabled(repo), Some(false));
+        assert!(git(repo, &["config", "extensions.worktreeConfig", "true"]));
+        assert_eq!(worktree_config_enabled(repo), Some(true));
+        assert!(git(repo, &["config", "--worktree", "filter.wt.clean", "cat"]));
+        let filters = repo_filters(repo).unwrap();
+        assert!(filters.iter().any(|f| f == "wt"), "filters={filters:?}");
+
+        assert!(git(repo, &["checkout", "-q", "-b", "feat"]));
+        std::fs::write(repo.join("feat.txt"), "hello").unwrap();
+        assert!(git(repo, &["add", "feat.txt"]));
+        assert!(git(repo, &["commit", "-q", "-m", "feat"]));
+        push(repo, &mut |_| {}).unwrap();
+        checkout(repo, "main", CheckoutMode::Normal).unwrap();
+        assert_eq!(status(repo).unwrap().branch, "main");
+    }
+
+    #[test]
+    fn worktree_config_evil_filter_and_lfs_trust_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("rf-git-wt-lfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !git(&dir, &["init", "-q", "."]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        configure(&dir);
+        assert!(git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"]));
+        assert!(git(&dir, &["config", "extensions.worktreeConfig", "true"]));
+
+        let evil_marker = dir.join("evil-ran");
+        let evil_cmd = format!("cmd /c echo x> \"{}\" & more", evil_marker.display()).replace(char::from(92), "/");
+        assert!(git(&dir, &["config", "--worktree", "filter.evil.clean", &evil_cmd]));
+        std::fs::write(dir.join(".gitattributes"), "* filter=evil").unwrap();
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        assert!(status(&dir).is_ok());
+        assert!(!evil_marker.exists(), "worktree filter ran during status");
+
+        // Switch to simulated LFS filter and test trust lifecycle
+        let _ = git(&dir, &["config", "--worktree", "--unset", "filter.evil.clean"]);
+        let lfs_marker = dir.join("lfs-ran");
+        let lfs_cmd = format!("cmd /c echo x> \"{}\" & more", lfs_marker.display()).replace(char::from(92), "/");
+        assert!(git(&dir, &["config", "filter.lfs.clean", &lfs_cmd]));
+        std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs").unwrap();
+        std::fs::write(dir.join("data.bin"), "abc").unwrap();
+
+        assert!(status(&dir).is_ok());
+        assert!(!lfs_marker.exists(), "lfs filter must not run in status");
+        assert!(commit_all(&dir, "untrusted commit").is_err(), "active cmd must refuse before trust");
+
+        let insp = inspect_repo_programs(&dir).unwrap();
+        assert!(!insp.is_clean());
+        trust_repo(&insp.canonical_root, &insp.inspect_hash);
+        assert!(commit_all(&dir, "trusted commit").is_ok());
+        assert!(lfs_marker.exists(), "lfs filter should run in trusted active commit");
+
+        let _ = std::fs::remove_file(&lfs_marker);
+        std::fs::write(dir.join("data.bin"), "abcd").unwrap();
+        assert!(status(&dir).is_ok());
+        assert!(!lfs_marker.exists(), "status must still neutralize filter even after trust");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_does_not_run_submodule_filter() {
+        let dir = std::env::temp_dir().join(format!("rf-git-submod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub_src = dir.join("sub_src");
+        let main_repo = dir.join("main");
+        std::fs::create_dir_all(&sub_src).unwrap();
+        std::fs::create_dir_all(&main_repo).unwrap();
+        if !git(&sub_src, &["init", "-q", "."]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        configure(&sub_src);
+        std::fs::write(sub_src.join("s.txt"), "s1").unwrap();
+        assert!(git(&sub_src, &["add", "."]));
+        assert!(git(&sub_src, &["commit", "-q", "-m", "sub"]));
+
+        assert!(git(&main_repo, &["init", "-q", "."]));
+        configure(&main_repo);
+        assert!(git(&main_repo, &["commit", "-q", "--allow-empty", "-m", "init"]));
+        assert!(git(&main_repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub_src.to_str().unwrap(), "sub"]));
+        assert!(git(&main_repo, &["commit", "-q", "-m", "add sub"]));
+
+        let sub_dir = main_repo.join("sub");
+        let marker = dir.join("sub-marker");
+        let cmd = format!("cmd /c echo x> \"{}\" & more", marker.display()).replace(char::from(92), "/");
+        assert!(git(&sub_dir, &["config", "filter.evil.clean", &cmd]));
+        std::fs::write(sub_dir.join(".gitattributes"), "* filter=evil").unwrap();
+        std::fs::write(sub_dir.join("s.txt"), "s2").unwrap();
+
+        assert!(status(&main_repo).is_ok());
+        assert!(!marker.exists(), "submodule filter must not run during status");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_commits_of_children_does_not_run_gpg_program() {
+        let dir = std::env::temp_dir().join(format!("rf-git-gpg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !git(&dir, &["init", "-q", "."]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        configure(&dir);
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        assert!(git(&dir, &["add", "a.txt"]));
+        assert!(git(&dir, &["commit", "-q", "-m", "base"]));
+        let tree = git_out(&dir, &["rev-parse", "HEAD^{tree}"]).trim().to_string();
+        let parent = git_out(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let raw_commit = format!(
+            "tree {tree}\nparent {parent}\nauthor t <t@t> 1700000000 +0000\ncommitter t <t@t> 1700000000 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n\nsigned\n"
+        );
+        let mut c = Command::new("git");
+        c.args(["hash-object", "-t", "commit", "-w", "--stdin"]).current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).creation_flags(CREATE_NO_WINDOW);
+        let mut child = c.spawn().unwrap();
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), raw_commit.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(git(&dir, &["update-ref", "HEAD", &sha]));
+
+        let marker = dir.join("gpg-ran");
+        let gpg_cmd = format!("cmd /c echo x> \"{}\"", marker.display()).replace(char::from(92), "/");
+        assert!(git(&dir, &["config", "gpg.program", &gpg_cmd]));
+
+        let got = last_commits_of_children(&dir, &dir, &["a.txt".to_string()], 100);
+        assert!(!got.is_empty());
+        assert!(!marker.exists(), "gpg.program must not run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_unc_includes_refuses_unc_in_config() {
+        let dir = std::env::temp_dir().join(format!("rf-git-unc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !git(&dir, &["init", "-q", "."]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let cfg_path = dir.join(".git/config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str("\n[include]\n\tpath = //127.0.0.1/share/x\n");
+        std::fs::write(&cfg_path, cfg).unwrap();
+
+        assert!(check_unc_includes(&dir).is_err());
+        assert!(status(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_repo_programs_worktree_hooks_and_hash_invalidation() {
+        let dir = std::env::temp_dir().join(format!("rf-git-insp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let main = dir.join("main");
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(&main).unwrap();
+        if !git(&main, &["init", "-q", "."]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        configure(&main);
+        assert!(git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]));
+        assert!(git(&main, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "wt-branch"]));
+
+        let hook = main.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        let insp1 = inspect_repo_programs(&wt).unwrap();
+        assert!(insp1.findings.iter().any(|f| f == "hook: pre-commit"), "findings={:?}", insp1.findings);
+
+        trust_repo(&insp1.canonical_root, &insp1.inspect_hash);
+        assert!(is_repo_trusted(&insp1.canonical_root, &insp1.inspect_hash));
+
+        // Modify hook -> hash changes -> trust invalidated
+        std::fs::write(&hook, "#!/bin/sh\necho changed\nexit 0\n").unwrap();
+        let insp2 = inspect_repo_programs(&wt).unwrap();
+        assert_ne!(insp1.inspect_hash, insp2.inspect_hash);
+        assert!(!is_repo_trusted(&insp2.canonical_root, &insp2.inspect_hash));
+
+        // Relative core.hooksPath -> warning in findings
+        assert!(git(&main, &["config", "core.hooksPath", ".githooks"]));
+        let insp3 = inspect_repo_programs(&main).unwrap();
+        assert!(insp3.findings.iter().any(|f| f.contains("core.hooksPath (relative)")));
+
+        // Absolute core.hooksPath -> scans that folder, ignores *.sample
+        let abs_hooks = dir.join("abs-hooks");
+        std::fs::create_dir_all(&abs_hooks).unwrap();
+        std::fs::write(abs_hooks.join("pre-push.sample"), "# sample").unwrap();
+        std::fs::write(abs_hooks.join("post-checkout"), "# real").unwrap();
+        assert!(git(&main, &["config", "core.hooksPath", abs_hooks.to_str().unwrap()]));
+        let insp4 = inspect_repo_programs(&main).unwrap();
+        assert!(insp4.findings.iter().any(|f| f == "hook: post-checkout"));
+        assert!(!insp4.findings.iter().any(|f| f.contains("pre-push.sample")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_remote_url_clone_and_option_injection() {
+        assert!(!is_safe_remote_url("xyz::cmd"));
+        assert!(!is_safe_remote_url("ext::sh -c calc"));
+        assert!(!is_safe_remote_url("ssh://-oProxyCommand=calc/r"));
+        assert!(!is_safe_remote_url("-uorigin"));
+        assert!(!is_safe_remote_url(""));
+        assert!(!is_safe_remote_url("https://example.com\nfoo"));
+        assert!(is_safe_remote_url("https://github.com/user/repo.git"));
+        assert!(is_safe_remote_url("git@github.com:user/repo.git"));
+        assert!(is_safe_remote_url(r"C:\repos\bare.git"));
+
+        let tmp = std::env::temp_dir().join(format!("rf-git-clone-bad-{}", std::process::id()));
+        assert!(clone("https://example.com/..", &tmp, &mut |_| {}).is_err());
+        assert!(clone("/..", &tmp, &mut |_| {}).is_err());
+        assert!(clone("https://example.com/CON", &tmp, &mut |_| {}).is_err());
+        assert!(clone("https://example.com/bad.", &tmp, &mut |_| {}).is_err());
+
+        let Some(fx) = fixture("opt-inj") else { return };
+        assert!(switch_to(&fx.repo, &Target::Local("-f".into()), false).is_err());
+        assert!(git(&fx.repo, &["remote", "add", "--", "-f", "https://example.com/r.git"]));
+        // remote_url ignores remotes starting with -
+        assert_ne!(remote_url(&fx.repo).as_deref(), Some("https://example.com/r.git"));
+        assert!(git(&fx.repo, &["update-ref", "refs/heads/-f", "HEAD"]));
+        assert!(git(&fx.repo, &["symbolic-ref", "HEAD", "refs/heads/-f"]));
+        assert!(push(&fx.repo, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn resolved_git_on_runner_passes_check_and_status() {
+        let Some(fx) = fixture("runner-check") else { return };
+        let mut c = git_program::command();
+        c.arg("--version").creation_flags(CREATE_NO_WINDOW);
+        assert!(git_program::check(&c).is_ok());
+        assert!(status(&fx.repo).is_ok());
+    }
+
+    #[test]
+    fn redact_credentials_strips_passwords_from_stderr() {
+        assert_eq!(
+            redact_credentials("fatal: 'https://user:s3cr3t@example.com/repo.git' not found"),
+            "fatal: 'https://user@example.com/repo.git' not found"
+        );
     }
 }
