@@ -58,6 +58,49 @@ fn from_portable(value: &str, profile: &str) -> String {
     }
 }
 
+/// Strips any password from URL userinfo (`scheme://user:pass@host/...` -> `scheme://user@host/...`) without percent-decoding.
+pub(crate) fn redact_url_password(s: &str) -> String {
+    let Some(scheme_end) = s.find("://") else {
+        return s.to_string();
+    };
+    let auth_start = scheme_end + 3;
+    let rest = &s[auth_start..];
+    let auth_len = rest.find('/').unwrap_or(rest.len());
+    let auth = &rest[..auth_len];
+    let Some(at_pos) = auth.rfind('@') else {
+        return s.to_string();
+    };
+    let userinfo = &auth[..at_pos];
+    let Some(colon_pos) = userinfo.find(':') else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..auth_start]);
+    out.push_str(&userinfo[..colon_pos]);
+    out.push_str(&auth[at_pos..]);
+    out.push_str(&rest[auth_len..]);
+    out
+}
+
+/// Removes any URL password from a path being pinned and notifies the user if anything was redacted.
+pub(crate) fn sanitize_pin_path(path: std::path::PathBuf, cx: &mut gpui_kit::App) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    let clean = redact_url_password(&raw);
+    if clean != raw.as_ref() {
+        let msg = crate::i18n::tx(
+            "Sabitlenen URLdeki parola gizlendi",
+            "Password removed from pinned URL",
+        );
+        if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+            let _ = w.update(cx, |_, window, cx| {
+                crate::prompt::notice(crate::i18n::t("Kenar çubuğuna sabitle"), msg.to_string(), window, cx);
+            });
+        }
+        return std::path::PathBuf::from(clean);
+    }
+    path
+}
+
 /// Every string in `v`, at any depth, passed through `f`.
 fn map_strings(v: &mut toml::Value, f: &dyn Fn(&str) -> String) {
     match v {
@@ -75,7 +118,7 @@ pub fn export_text(settings: &toml::Table, dialogs_on: bool, profile: &str) -> R
         t.remove(*k);
     }
     let mut v = toml::Value::Table(t);
-    map_strings(&mut v, &|s| to_portable(s, profile));
+    map_strings(&mut v, &|s| redact_url_password(&to_portable(s, profile)));
     let toml::Value::Table(mut t) = v else { unreachable!() };
     t.insert(DIALOGS_KEY.into(), toml::Value::Boolean(dialogs_on));
     toml::to_string_pretty(&t)
@@ -90,7 +133,7 @@ pub fn import_text(text: &str, profile: &str) -> Result<(String, Option<bool>), 
         t.remove(*k);
     }
     let mut v = toml::Value::Table(t);
-    map_strings(&mut v, &|s| from_portable(s, profile));
+    map_strings(&mut v, &|s| redact_url_password(&from_portable(s, profile)));
     Ok((toml::to_string(&v).unwrap_or_default(), dialogs))
 }
 
@@ -196,5 +239,34 @@ mod tests {
     fn an_older_export_has_no_dialog_choice() {
         let (_, dialogs) = import_text("theme = \"dark\"", r"C:\Users\x").unwrap();
         assert_eq!(dialogs, None);
+    }
+
+    #[test]
+    fn export_and_import_redact_url_passwords_across_all_keys() {
+        let mut t = toml::Table::new();
+        t.insert(
+            "pinned".into(),
+            toml::Value::Array(vec![
+                "ftp://user:secret@host/dir".into(),
+                "ftp://user@host/dir".into(),
+                r"C:\Users\Me\Docs".into(),
+            ]),
+        );
+        t.insert("open_rules".into(), toml::Value::Array(vec!["ftp://user:secret@host/dir".into()]));
+        t.insert("custom_unknown".into(), "ftp://user:secret@host/dir".into());
+
+        let exported = export_text(&t, false, r"C:\Users\Me").unwrap();
+        assert!(!exported.contains("secret"), "{exported}");
+        assert!(exported.contains("ftp://user@host/dir"), "{exported}");
+        assert!(exported.contains(r"%USERPROFILE%\Docs"), "{exported}");
+
+        let raw_import = r#"
+pinned = ["ftp://user:secret@host/dir", "ftp://user@host/dir"]
+open_rules = ["ftp://user:secret@host/dir"]
+custom_unknown = "ftp://user:secret@host/dir"
+"#;
+        let (imported, _) = import_text(raw_import, r"C:\Users\Me").unwrap();
+        assert!(!imported.contains("secret"), "{imported}");
+        assert!(imported.contains("ftp://user@host/dir"), "{imported}");
     }
 }

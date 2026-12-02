@@ -14553,5 +14553,29 @@
   "key": "en:FTP sends credentials in cleartext. Avoid entering a password in the URL.",
   "tr": "FTP bağlantısı kimlik bilgilerini düz metin olarak gönderir. Parolayı adres çubuğuna yazmaktan kaçının.",
   "en": "FTP sends credentials in cleartext. Avoid entering a password in the URL."
+ },
+ {
+  "id": "26544b20",
+  "key": "en:Creating a short link sends your hardware and benchmark data to rustyfiles.com.",
+  "tr": "Kısa bağlantı oluşturmak donanım ve test verilerini rustyfiles.com sitesine gönderir.",
+  "en": "Creating a short link sends your hardware and benchmark data to rustyfiles.com."
+ },
+ {
+  "id": "f8408e8a",
+  "key": "en:Create short link",
+  "tr": "Kısa bağlantı oluştur",
+  "en": "Create short link"
+ },
+ {
+  "id": "7c8e4256",
+  "key": "en:Short link copied",
+  "tr": "Kısa bağlantı kopyalandı",
+  "en": "Short link copied"
+ },
+ {
+  "id": "94680ec6",
+  "key": "en:Password removed from pinned URL",
+  "tr": "Sabitlenen URLdeki parola gizlendi",
+  "en": "Password removed from pinned URL"
  }
 ]

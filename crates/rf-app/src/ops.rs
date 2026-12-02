@@ -1502,6 +1502,7 @@ impl FolderView {
     }
 
     pub fn pin(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let dir = crate::settings_transfer::sanitize_pin_path(dir, cx);
         let current: Vec<PathBuf> = self.places_pinned_paths(cx);
         crate::settings::update(cx, |s| {
             let mut v = s.pinned.clone().unwrap_or(current);
