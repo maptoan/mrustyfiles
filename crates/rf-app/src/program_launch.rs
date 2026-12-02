@@ -30,9 +30,7 @@ pub(crate) fn split_arguments(text: &str) -> anyhow::Result<Vec<OsString>> {
     }
 }
 
-pub(crate) fn accepts_program(path: &Path) -> bool {
-    path.extension().is_some_and(|e| ["exe", "com", "bat", "cmd", "lnk"].iter().any(|ext| e.eq_ignore_ascii_case(ext)))
-}
+pub(crate) use rf_core::launch_guard::{accepts_program, powershell_runs_a_file};
 
 /// Starts an executable or a batch script, or returns the directory a shortcut points to.
 /// Run off the UI thread. Paths are passed as individual arguments.
@@ -50,13 +48,20 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<OsString>, uses_paths: boo
         "{}", tx("Program bulunamadı.", "Program not found."));
     // Command can quote paths for an executable or a batch file. Explicit shell command
     // evaluation has its own syntax and must not interpret characters from filenames.
-    if uses_paths && exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("cmd")) {
-        anyhow::ensure!(!arguments.iter().any(|a| a.to_string_lossy().contains(['&', '|', '<', '>', '^', '%', '!', '(', ')', '"', '\r', '\n'])),
-            "{}", tx("Bu bağımsız değişkenleri doğrudan bir .bat veya .cmd dosyasına verin.", "Pass these arguments directly to a .bat or .cmd file."));
-    }
-    if uses_paths && exe.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("powershell") || s.eq_ignore_ascii_case("pwsh")) {
-        let all: Vec<String> = existing.iter().chain(&arguments).map(|a| a.to_string_lossy().into_owned()).collect();
-        anyhow::ensure!(powershell_runs_a_file(&all), "{}", tx("Dosya yollarını geçirmek için PowerShell -File kullanın.", "Use PowerShell -File to pass file paths."));
+    if uses_paths {
+        let existing_s: Vec<String> = existing.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let file_s: Vec<String> = arguments.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        if let Err(reason) = rf_core::launch_guard::validate_interpreter_args(&exe, &existing_s, &file_s) {
+            let msg = match reason {
+                rf_core::launch_guard::LaunchRejection::CmdMetacharacters => {
+                    tx("Bu bağımsız değişkenleri doğrudan bir .bat veya .cmd dosyasına verin.", "Pass these arguments directly to a .bat or .cmd file.")
+                }
+                rf_core::launch_guard::LaunchRejection::PowerShellRequiresFile => {
+                    tx("Dosya yollarını geçirmek için PowerShell -File kullanın.", "Use PowerShell -File to pass file paths.")
+                }
+            };
+            anyhow::bail!("{msg}");
+        }
     }
     let mut command = std::process::Command::new(&exe);
     command.args(existing).args(arguments);
@@ -65,45 +70,6 @@ pub(crate) fn launch(program: PathBuf, arguments: Vec<OsString>, uses_paths: boo
     }
     command.spawn()?;
     Ok(None)
-}
-
-/// Whether PowerShell, given `args`, runs a script FILE with what follows as its arguments, so that a file name among them is never
-/// read as PowerShell (`$(calc).txt`). An allowlist (a private security report showed a list of refused switches missed `/c`, `–c` with
-/// another dash, `-cwa`, `-commandw` and plain arguments, which Windows PowerShell takes as a command): the `-File` switch must come,
-/// and before it only switches that are not a command and the values of the few that take one.
-pub(crate) fn powershell_runs_a_file(args: &[String]) -> bool {
-    // a switch's name: after `-`, `/` or another dash (PowerShell takes the en and em dashes and the horizontal bar too)
-    let switch = |a: &str| -> Option<String> {
-        let t = a.trim_start_matches(['-', '/', '\u{2013}', '\u{2014}', '\u{2015}']);
-        (t.len() < a.len() && !t.is_empty()).then(|| t.to_ascii_lowercase())
-    };
-    let is = |name: &str, full: &str, shortest: usize| name.len() >= shortest && full.starts_with(name);
-    // switches that take a value (the next argument)
-    let takes_value = |n: &str| {
-        is(n, "executionpolicy", 2) || n == "ep" || is(n, "windowstyle", 1) || is(n, "workingdirectory", 2) || n == "wd" || is(n, "configurationname", 4)
-            || is(n, "inputformat", 2) || is(n, "outputformat", 2) || is(n, "settingsfile", 2) || is(n, "version", 1)
-    };
-    let mut value_next = false;
-    for a in args {
-        if value_next {
-            value_next = false;
-            continue;
-        }
-        let Some(n) = switch(a) else { return false };
-        // -File: what follows is the script and its arguments
-        if is(&n, "file", 1) {
-            return true;
-        }
-        if takes_value(&n) {
-            value_next = true;
-            continue;
-        }
-        // anything that is or may be a command
-        if n.starts_with('c') || n.starts_with('e') || n == "cwa" {
-            return false;
-        }
-    }
-    false
 }
 
 pub(crate) fn launch_error(error: anyhow::Error, window: &mut Window, cx: &mut App) {

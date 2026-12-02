@@ -84,7 +84,24 @@ fn valid_program(program: &str) -> bool {
     !expanded.is_empty() && (!rf_core::addrcmd::has_dir_part(&expanded) || Path::new(&expanded).is_absolute())
 }
 
+fn run_resolved(command: QuickCommand, arguments: Vec<OsString>, uses_paths: bool, folder: Option<PathBuf>) -> anyhow::Result<Option<PathBuf>> {
+    anyhow::ensure!(valid_program(&command.program), "{}", tx("Program bulunamadı.", "Program not found."));
+    let program = expand_path(&command.program);
+    let path = PathBuf::from(&program);
+    let exe = if path.is_absolute() && accepts_program(&path) {
+        path
+    } else {
+        let line = rf_core::addrcmd::CommandLine { program, args: String::new() };
+        rf_win::runfind::find(&[line], Path::new(""))
+            .ok_or_else(|| anyhow::anyhow!("{}", tx("Program bulunamadı.", "Program not found.")))?.exe
+    };
+    launch(exe, arguments, uses_paths, folder)
+}
+
 pub(crate) fn run(command: QuickCommand, folder: Option<PathBuf>, selection: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+    if !valid_program(&command.program) {
+        return launch_error(anyhow::anyhow!("{}", tx("Program bulunamadı.", "Program not found.")), window, cx);
+    }
     let (arguments, uses_paths) = match command.arguments(folder.as_deref(), &selection) {
         Ok(args) => args,
         Err(err) => return launch_error(err, window, cx),
@@ -92,19 +109,7 @@ pub(crate) fn run(command: QuickCommand, folder: Option<PathBuf>, selection: Vec
     let window = window.window_handle();
     let (tx_result, result) = futures::channel::oneshot::channel();
     std::thread::spawn(move || {
-        let run = || {
-            let program = expand_path(&command.program);
-            let path = PathBuf::from(&program);
-            let exe = if path.is_absolute() && accepts_program(&path) {
-                path
-            } else {
-                let line = rf_core::addrcmd::CommandLine { program, args: String::new() };
-                rf_win::runfind::find(&[line], Path::new(""))
-                    .ok_or_else(|| anyhow::anyhow!("{}", tx("Program bulunamadı.", "Program not found.")))?.exe
-            };
-            launch(exe, arguments, uses_paths, folder)
-        };
-        let _ = tx_result.send(run());
+        let _ = tx_result.send(run_resolved(command, arguments, uses_paths, folder));
     });
     cx.spawn(async move |cx| match result.await {
         Ok(Ok(Some(folder))) => {
@@ -300,5 +305,19 @@ mod tests {
         assert_eq!(command, restored);
         assert!(restored.in_menu);
         assert_eq!(restored.menu_label(), "My tool");
+    }
+
+    #[test]
+    fn run_rejects_relative_program_with_separator() {
+        assert!(!valid_program(r".\evil.exe"));
+        let cmd = QuickCommand {
+            label: "Evil".into(),
+            program: r".\evil.exe".into(),
+            arguments: String::new(),
+            icon: None,
+            tooltip: String::new(),
+            in_menu: false,
+        };
+        assert!(super::run_resolved(cmd, Vec::new(), false, None).is_err());
     }
 }
