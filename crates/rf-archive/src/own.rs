@@ -3,13 +3,14 @@
 //! reports progress and relays cancellation.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::{Cancelled, ExtractStats, PasswordError, Progress, names, sanitize, timeconv};
 
@@ -86,6 +87,8 @@ struct Shared<'a> {
     current: Mutex<String>,
     /// The first error a writer hit (its own: disk full, cancelled, …).
     error: Mutex<Option<anyhow::Error>>,
+    /// Directories whose full ancestor chain has already been verified non-reparse.
+    verified_dirs: Mutex<HashSet<PathBuf>>,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -194,14 +197,14 @@ impl rarchive::Sink for DiskSink<'_> {
         }
         let wanted = self.sh.dest.join(&rel);
         if e.is_dir {
-            std::fs::create_dir_all(&wanted)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Klasör oluşturulamadı: {}", wanted.display()))))?;
+            super::ensure_dir_no_reparse_sync(&wanted, &self.sh.verified_dirs)
+                .map_err(|x| self.fail(x))?;
             self.sh.stats.lock().unwrap().dirs += 1;
             return Ok(false);
         }
         if let Some(parent) = wanted.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Klasör oluşturulamadı: {}", parent.display()))))?;
+            super::ensure_dir_no_reparse_sync(parent, &self.sh.verified_dirs)
+                .map_err(|x| self.fail(x))?;
         }
         // Never overwrite: pick a free name; create_new closes the race window (other
         // threads may be creating files in the same folder).
@@ -292,7 +295,8 @@ pub(crate) fn extract(
             total += e.size;
         }
     }
-    std::fs::create_dir_all(dest).with_context(|| format!("Klasör oluşturulamadı: {}", dest.display()))?;
+    let verified_dirs = Mutex::new(HashSet::new());
+    super::ensure_dir_no_reparse_sync(dest, &verified_dirs)?;
     let sh = Shared {
         dest,
         only,
@@ -303,6 +307,7 @@ pub(crate) fn extract(
         stats: Mutex::new(ExtractStats::default()),
         current: Mutex::new(String::new()),
         error: Mutex::new(None),
+        verified_dirs,
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();

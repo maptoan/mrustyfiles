@@ -64,10 +64,7 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
     // each folder once (asking the file system again per file costs two calls through the
     // antivirus filter)
     if let Some(parent) = wanted.parent() {
-        if !made.lock().unwrap().contains(parent) {
-            fs::create_dir_all(parent).with_context(|| format!("Klasör oluşturulamadı: {}", parent.display()))?;
-            made.lock().unwrap().insert(parent.to_path_buf());
-        }
+        crate::ensure_dir_no_reparse_sync(parent, made)?;
     }
     // the plain name first; only a clash looks for a free one
     let mut target = wanted.to_path_buf();

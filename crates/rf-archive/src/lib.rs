@@ -867,6 +867,8 @@ struct Extractor<'a> {
     only: Only,
     /// Shared byte budget across all writers and skipped entries.
     budget: Budget,
+    /// Directories whose full ancestor chain has already been verified non-reparse.
+    verified_dirs: HashSet<PathBuf>,
 }
 
 impl<'a> Extractor<'a> {
@@ -890,6 +892,7 @@ impl<'a> Extractor<'a> {
             read_failed: false,
             only: Only::default(),
             budget: Budget::new(None),
+            verified_dirs: HashSet::new(),
         }
     }
 
@@ -921,7 +924,7 @@ impl<'a> Extractor<'a> {
             return Ok(());
         }
         let target = self.dest.join(rel);
-        fs::create_dir_all(&target).with_context(|| format!("Klasör oluşturulamadı: {}", target.display()))?;
+        ensure_dir_no_reparse(&target, &mut self.verified_dirs)?;
         self.stats.dirs += 1;
         self.emit(display, false);
         Ok(())
@@ -949,7 +952,7 @@ impl<'a> Extractor<'a> {
         }
         let wanted = self.dest.join(rel);
         if let Some(parent) = wanted.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("Klasör oluşturulamadı: {}", parent.display()))?;
+            ensure_dir_no_reparse(parent, &mut self.verified_dirs)?;
         }
         // Never overwrite: pick a free name; create_new closes the race window.
         let mut target = unique_path(&wanted, true);
@@ -1038,7 +1041,7 @@ pub fn extract_with(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     let kind = kind_of(archive).with_context(|| format!("Desteklenmeyen arşiv türü: {}", archive.display()))?;
-    fs::create_dir_all(dest_dir).with_context(|| format!("Klasör oluşturulamadı: {}", dest_dir.display()))?;
+    ensure_dir_no_reparse(dest_dir, &mut HashSet::new())?;
     match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
         Kind::SevenZ => extract_7z(archive, dest_dir, opts, progress, cancelled),
@@ -1321,6 +1324,64 @@ fn is_reparse(m: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_reparse(m: &fs::Metadata) -> bool {
     m.file_type().is_symlink()
+}
+
+/// Creates `dir` component by component with `create_dir`, verifying each
+/// component via `symlink_metadata` is not a symlink or Windows reparse point.
+/// `verified` caches directories whose full ancestor chain has already passed.
+///
+/// TOCTOU limitation: another process can still swap a verified directory for
+/// a symlink/junction between this check and the subsequent `OpenOptions::create_new`
+/// on a child file (full mitigation requires `openat`/`O_NOFOLLOW` per component).
+pub(crate) fn ensure_dir_no_reparse(dir: &Path, verified: &mut HashSet<PathBuf>) -> Result<()> {
+    if verified.contains(dir) {
+        return Ok(());
+    }
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => bail!("Geçersiz klasör yolu: {}", dir.display()),
+            Component::Normal(part) => {
+                cur.push(part);
+                if verified.contains(&cur) {
+                    continue;
+                }
+                match fs::create_dir(&cur) {
+                    Ok(()) => {
+                        let m = fs::symlink_metadata(&cur)
+                            .with_context(|| format!("Klasör doğrulanamadı: {}", cur.display()))?;
+                        if is_reparse(&m) || !m.is_dir() {
+                            bail!("Hedef klasör bir sembolik bağlantı veya reparse point: {}", cur.display());
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        let m = fs::symlink_metadata(&cur)
+                            .with_context(|| format!("Klasör doğrulanamadı: {}", cur.display()))?;
+                        if is_reparse(&m) {
+                            bail!("Hedef klasör bir sembolik bağlantı veya reparse point: {}", cur.display());
+                        }
+                        if !m.is_dir() {
+                            bail!("Klasör oluşturulamadı (dosya zaten var): {}", cur.display());
+                        }
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("Klasör oluşturulamadı: {}", cur.display()));
+                    }
+                }
+                verified.insert(cur.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Thread-safe wrapper around [`ensure_dir_no_reparse`] for parallel extractors.
+pub(crate) fn ensure_dir_no_reparse_sync(dir: &Path, verified: &Mutex<HashSet<PathBuf>>) -> Result<()> {
+    let mut guard = verified.lock().unwrap();
+    ensure_dir_no_reparse(dir, &mut guard)
 }
 
 fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
@@ -3134,6 +3195,88 @@ mod tests {
         let st_zip = extract_with(&arch_zip, &out.join("dest_zip"), &opts, &mut |_| {}, &|| false).unwrap();
         assert_eq!(st_zip.files, 1);
         assert_eq!(st_zip.bytes, 2048);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_at_dest_is_rejected_without_touching_outside() {
+        use std::os::unix::fs::symlink;
+        let out = tmp("symlink_dest");
+        let outside = out.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"original").unwrap();
+
+        let arch_tar = out.join("p.tar");
+        {
+            let mut tb = tar::Builder::new(File::create(&arch_tar).unwrap());
+            let data = b"pwned";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tb.append_data(&mut h, "sub/payload.txt", &data[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        let arch_zip = out.join("p.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch_zip).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            zw.start_file("sub/payload.txt", o).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Case 1: dest itself is a symlink
+        let dest_sym = out.join("dest_sym");
+        symlink(&outside, &dest_sym).unwrap();
+        assert!(extract(&arch_tar, &dest_sym, &mut |_| {}, &|| false).is_err());
+        assert!(extract(&arch_zip, &dest_sym, &mut |_| {}, &|| false).is_err());
+        assert!(!outside.join("sub").exists());
+
+        // Case 2: nested folder inside dest is a symlink
+        let dest_nested = out.join("dest_nested");
+        fs::create_dir_all(&dest_nested).unwrap();
+        symlink(&outside, dest_nested.join("sub")).unwrap();
+        assert!(extract(&arch_tar, &dest_nested, &mut |_| {}, &|| false).is_err());
+        assert!(extract(&arch_zip, &dest_nested, &mut |_| {}, &|| false).is_err());
+        assert!(!outside.join("payload.txt").exists());
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"original");
+
+        // Normal extraction still succeeds
+        let dest_ok = out.join("dest_ok");
+        assert!(extract(&arch_tar, &dest_ok, &mut |_| {}, &|| false).is_ok());
+        assert_eq!(fs::read(dest_ok.join("sub/payload.txt")).unwrap(), b"pwned");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_at_dest_is_rejected() {
+        let out = tmp("junction_dest");
+        let outside = out.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let dest = out.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let junc = dest.join("sub");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let arch_zip = out.join("p.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch_zip).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            zw.start_file("sub/payload.txt", o).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(extract(&arch_zip, &dest, &mut |_| {}, &|| false).is_err());
+        assert!(!outside.join("payload.txt").exists());
         let _ = fs::remove_dir_all(&out);
     }
 }
