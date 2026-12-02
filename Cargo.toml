@@ -189,6 +189,10 @@ panic = "abort"
 strip = true
 debug = false
 
+[profile.release-dll]
+inherits = "release"
+panic = "unwind"
+
 # Iterating on optimized builds: release without LTO, incremental. A one-line change in rf-app
 # took 144 s with --release (thin LTO links the two exes) against ~10 s in dev (measured by the
 # rustbuilder session). Speed numbers and published builds still come from --release.
