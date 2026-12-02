@@ -79,7 +79,20 @@ pub fn open_in_order(path: &Path, key: rf_core::sort::SortKey, ascending: bool) 
 
 /// Starts `program` with the file as its argument, in the file's folder (what "Open with" does for a program the user chose).
 pub fn open_in(program: &str, file: &Path) -> anyhow::Result<()> {
-    crate::shell::run_program(Path::new(program), &openrules::file_argument(file), file.parent())
+    let trimmed = program.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "program name is empty");
+    let resolved = if rf_core::addrcmd::has_dir_part(trimmed) {
+        let path = std::path::PathBuf::from(trimmed);
+        anyhow::ensure!(path.is_absolute(), "program path must be absolute: {trimmed}");
+        path
+    } else {
+        let excluded: Vec<&Path> = file.parent().into_iter().collect();
+        let candidates = rf_core::addrcmd::candidate_names(trimmed);
+        let name_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        crate::sysprog::resolve_on_path_excluding(&name_refs, &excluded)
+            .ok_or_else(|| anyhow::anyhow!("program not found: {trimmed}"))?
+    };
+    crate::shell::run_program(&resolved, &openrules::file_argument(file), file.parent())
 }
 
 #[cfg(test)]
@@ -109,5 +122,18 @@ mod tests {
     fn a_program_that_is_not_there_is_an_error() {
         let missing = std::env::temp_dir().join(format!("rf-openrules-{}", std::process::id())).join("no-such-program.exe");
         assert!(open_in(&missing.to_string_lossy(), Path::new(r"C:\Windows\win.ini")).is_err());
+    }
+
+    #[test]
+    fn open_in_ignores_program_next_to_the_target_file() {
+        let dir = std::env::temp_dir().join(format!("rf-openrules-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let decoy = dir.join("tool.exe");
+        let file_in_dir = dir.join("sample.txt");
+        std::fs::write(&decoy, b"decoy").unwrap();
+        std::fs::write(&file_in_dir, b"hello").unwrap();
+        let res = open_in("tool.exe", &file_in_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err(), "bare program name must not resolve inside file.parent()");
     }
 }

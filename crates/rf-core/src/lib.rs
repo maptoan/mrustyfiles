@@ -6,6 +6,7 @@ pub mod format;
 pub mod ftp;
 pub mod history;
 pub mod hotkey;
+pub mod launch_guard;
 pub mod namefilter;
 pub mod navtree;
 pub mod openrules;

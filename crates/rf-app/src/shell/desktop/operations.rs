@@ -655,6 +655,17 @@ fn give_to_program(program: PathBuf, files: Vec<PathBuf>, rules: FolderRules, cx
             let cwd = program.parent().map(PathBuf::from).unwrap_or_default();
             (program, String::new(), cwd)
         };
+        if !exe.is_absolute() || !rf_core::launch_guard::accepts_program(&exe) {
+            return Outcome::Failed("program path is not valid".into());
+        }
+        let existing = match crate::program_launch::split_arguments(&extra) {
+            Ok(args) => args.into_iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            Err(e) => return Outcome::Failed(e.to_string()),
+        };
+        let file_args: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        if let Err(e) = rf_core::launch_guard::validate_interpreter_args(&exe, &existing, &file_args) {
+            return Outcome::Failed(e.to_string());
+        }
         let mut cmd = std::process::Command::new(&exe);
         if !extra.trim().is_empty() {
             cmd.raw_arg(extra);

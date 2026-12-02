@@ -23,18 +23,41 @@ pub fn start(launch: &Launch) -> anyhow::Result<()> {
 /// arguments first; a packaged app, and a shortcut that leads to one, through the activation manager's "open" for files. A
 /// shortcut whose program cannot be read (an installer's advertised shortcut) is opened by the shell with the files as its
 /// parameters.
+fn guard_open_files(exe: &std::path::Path, args: &str, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        exe.is_absolute() && rf_core::launch_guard::accepts_program(exe),
+        "program path is not valid"
+    );
+    let existing = rf_core::launch_guard::split_windows_args(args)?;
+    let file_args: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+    rf_core::launch_guard::validate_interpreter_args(exe, &existing, &file_args)?;
+    Ok(())
+}
+
 pub fn open_files(launch: &Launch, files: &[std::path::PathBuf]) -> anyhow::Result<()> {
     anyhow::ensure!(!files.is_empty(), "no files");
     let quoted = quote_all(files);
     match launch {
-        Launch::Exe { path, args } => open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent()),
+        Launch::Exe { path, args } => {
+            guard_open_files(path, args, files)?;
+            open_with_shell(path.as_os_str(), &after(args, &quoted), path.parent())
+        }
         Launch::Packaged(id) => open_packaged(id, files),
         Launch::Link(lnk) => {
             crate::shell::ensure_com();
             match super::pins::read_link(lnk) {
-                Some(f) if f.target.is_file() => open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent()),
+                Some(f) if f.target.is_file() => {
+                    guard_open_files(&f.target, &f.args, files)?;
+                    open_with_shell(f.target.as_os_str(), &after(&f.args, &quoted), f.target.parent())
+                }
                 Some(f) if f.aumid.as_deref().is_some_and(|a| !a.is_empty()) => open_packaged(f.aumid.as_deref().unwrap_or_default(), files),
-                _ => open_with_shell(lnk.as_os_str(), &quoted, None),
+                _ => {
+                    anyhow::ensure!(
+                        lnk.is_absolute() && rf_core::launch_guard::accepts_program(lnk),
+                        "program path is not valid"
+                    );
+                    open_with_shell(lnk.as_os_str(), &quoted, None)
+                }
             }
         }
     }
@@ -326,7 +349,7 @@ mod tests {
 
 #[cfg(test)]
 mod open_files_tests {
-    use super::{after, quote_all};
+    use super::{after, guard_open_files, quote_all};
     use std::path::PathBuf;
 
     #[test]
@@ -335,5 +358,14 @@ mod open_files_tests {
         assert_eq!(quote_all(&files), r#""C:\My Files\a.txt" "D:\\""#, "a root's backslash is doubled before the quote");
         assert_eq!(after("--profile work", &quote_all(&files[..1])), r#"--profile work "C:\My Files\a.txt""#);
         assert_eq!(after("  ", r#""x""#), r#""x""#);
+    }
+
+    #[test]
+    fn open_files_guard_rejects_relative_and_unsafe_interpreters() {
+        let bad = [PathBuf::from(r"C:\tmp\a&b.txt")];
+        assert!(guard_open_files(Path::new(r"cmd.exe"), "", &bad).is_err());
+        assert!(guard_open_files(Path::new(r"C:\Windows\System32\cmd.exe"), "", &bad).is_err());
+        assert!(guard_open_files(Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile", &[PathBuf::from(r"C:\tmp\$(calc).txt")]).is_err());
+        assert!(guard_open_files(Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile -File C:\s.ps1", &[PathBuf::from(r"C:\tmp\$(calc).txt")]).is_ok());
     }
 }
