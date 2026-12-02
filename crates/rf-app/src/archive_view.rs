@@ -75,7 +75,11 @@ pub fn set_password(archive: &Path, pw: Option<String>) {
 }
 
 pub fn options(archive: &Path) -> rf_archive::Options {
-    rf_archive::Options { password: PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(archive).cloned()), ..Default::default() }
+    rf_archive::Options {
+        password: PASSWORDS.lock().unwrap().as_ref().and_then(|m| m.get(archive).cloned()),
+        zone_identifier: rf_win::fileinfo::read_zone_identifier(archive),
+        ..Default::default()
+    }
 }
 
 /// Prefix of a listing error that asks for the archive's password.

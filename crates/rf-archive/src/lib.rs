@@ -124,10 +124,32 @@ pub struct Options {
     pub max_bytes: Option<u64>,
     /// Optional cancellation flag checked periodically by long listing loops (e.g. `list_with` on tar streams).
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Extraction only: raw `Zone.Identifier` stream bytes (MOTW) propagated to extracted files.
+    pub zone_identifier: Option<Vec<u8>>,
 }
 
 /// Default byte budget for skipped (`!only.wants`) entries when `Options::max_bytes` is `None`.
 const DEFAULT_SKIP_MAX_BYTES: u64 = 8 << 30;
+
+/// Writes the `Zone.Identifier` NTFS alternate data stream on Windows.
+/// Ignores `ERROR_NOT_SUPPORTED` / `ERROR_INVALID_NAME` (e.g. FAT32/exFAT) and other
+/// best-effort failures so extraction is not aborted.
+#[cfg(windows)]
+pub(crate) fn write_zone(path: &Path, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_NAME: i32 = 123;
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    if let Err(e) = fs::write(stream, data) {
+        let _ = matches!(e.raw_os_error(), Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_NAME));
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn write_zone(_path: &Path, _data: &[u8]) {}
 
 /// Shared decompression byte budget across `Extractor`, `ParWriter`, and `DiskSink`.
 #[derive(Clone)]
@@ -869,6 +891,7 @@ struct Extractor<'a> {
     budget: Budget,
     /// Directories whose full ancestor chain has already been verified non-reparse.
     verified_dirs: HashSet<PathBuf>,
+    zone_identifier: Option<Vec<u8>>,
 }
 
 impl<'a> Extractor<'a> {
@@ -893,6 +916,7 @@ impl<'a> Extractor<'a> {
             only: Only::default(),
             budget: Budget::new(None),
             verified_dirs: HashSet::new(),
+            zone_identifier: None,
         }
     }
 
@@ -903,6 +927,11 @@ impl<'a> Extractor<'a> {
 
     fn budget(mut self, budget: Budget) -> Self {
         self.budget = budget;
+        self
+    }
+
+    fn zone(mut self, zone: Option<&[u8]>) -> Self {
+        self.zone_identifier = zone.map(Vec::from);
         self
     }
 
@@ -997,6 +1026,9 @@ impl<'a> Extractor<'a> {
             }
             w.flush()?;
             drop(w);
+            if let Some(z) = self.zone_identifier.as_deref() {
+                write_zone(&target, z);
+            }
             if let Some(t) = mtime {
                 let _ = file.set_modified(t);
             }
@@ -1048,7 +1080,7 @@ pub fn extract_with(
         Kind::Rar => rar::extract(archive, dest_dir, opts, progress, cancelled),
         Kind::Iso => iso::extract(archive, dest_dir, opts, progress, cancelled),
         k if is_tar(k) => extract_tar(k, archive, dest_dir, opts, progress, cancelled),
-        k => extract_single(k, archive, dest_dir, Budget::new(opts.max_bytes), progress, cancelled),
+        k => extract_single(k, archive, dest_dir, Budget::new(opts.max_bytes), opts.zone_identifier.as_deref(), progress, cancelled),
     }
 }
 
@@ -1064,7 +1096,7 @@ fn extract_zip(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(&opts.only), Budget::new(opts.max_bytes), progress, cancelled);
+        return own::extract(a, dest, &Only::new(&opts.only), Budget::new(opts.max_bytes), opts.zone_identifier.as_deref(), progress, cancelled);
     }
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context("Zip dosyası okunamadı")?;
     // Validate every name first so a hostile archive writes nothing at all.
@@ -1084,7 +1116,7 @@ fn extract_zip(
         let Some(pw) = pw else { return Err(PasswordError::Required.into()) };
         zip_open(&mut za, i, Some(pw))?;
     }
-    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only)).budget(Budget::new(opts.max_bytes));
+    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only)).budget(Budget::new(opts.max_bytes)).zone(opts.zone_identifier.as_deref());
     for i in 0..za.len() {
         let mut f = zip_open(&mut za, i, pw)?;
         let name = names::entry_name(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?).into_owned();
@@ -1169,7 +1201,7 @@ fn extract_7z(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(&opts.only), Budget::new(opts.max_bytes), progress, cancelled);
+        return own::extract(a, dest, &Only::new(&opts.only), Budget::new(opts.max_bytes), opts.zone_identifier.as_deref(), progress, cancelled);
     }
     let ar = open_7z_archive(archive, opts)?;
     let encrypted = sz_is_encrypted(&ar);
@@ -1184,7 +1216,7 @@ fn extract_7z(
             total += e.size;
         }
     }
-    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only)).budget(Budget::new(opts.max_bytes));
+    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only)).budget(Budget::new(opts.max_bytes)).zone(opts.zone_identifier.as_deref());
     let mut failure: Option<anyhow::Error> = None;
     let res = reader.for_each_entries(|e, r| {
         let mut step = || -> Result<()> {
@@ -1228,10 +1260,10 @@ fn extract_tar(
     let total = source_len(archive)?;
     let counter = Rc::new(Cell::new(0u64));
     let budget = Budget::new(opts.max_bytes);
-    let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(&opts.only)).budget(budget.clone());
+    let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(&opts.only)).budget(budget.clone()).zone(opts.zone_identifier.as_deref());
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
-    let pw = parwrite::ParWriter::new(parwrite::threads(), budget);
+    let pw = parwrite::ParWriter::new(parwrite::threads(), budget, opts.zone_identifier.clone());
     let res = (|| -> Result<()> {
         for (seen, e) in ar.entries().context("Tar okunamadı")?.enumerate() {
             anyhow::ensure!(seen < LIST_TAR_MAX, "Tar arşivinde çok fazla girdi var");
@@ -1291,12 +1323,13 @@ fn extract_single(
     archive: &Path,
     dest: &Path,
     budget: Budget,
+    zone: Option<&[u8]>,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     let meta = fs::metadata(archive)?;
     let counter = Rc::new(Cell::new(0u64));
-    let mut ex = Extractor::new(dest, source_len(archive)?, Some(counter.clone()), progress, cancelled).budget(budget);
+    let mut ex = Extractor::new(dest, source_len(archive)?, Some(counter.clone()), progress, cancelled).budget(budget).zone(zone);
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context("Geçersiz dosya adı")?;
@@ -3276,7 +3309,76 @@ mod tests {
             zw.finish().unwrap();
         }
         assert!(extract(&arch_zip, &dest, &mut |_| {}, &|| false).is_err());
+
         assert!(!outside.join("payload.txt").exists());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn extract_with_zone_identifier_succeeds_and_keeps_mtime() {
+        let out = tmp("zone_id_extract");
+        let src_dir = out.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_file = src_dir.join("hello.txt");
+        fs::write(&src_file, b"hello motw").unwrap();
+        let fixed_secs = 1_650_000_000u64;
+        let fixed_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(fixed_secs);
+        File::options().write(true).open(&src_file).unwrap().set_modified(fixed_time).unwrap();
+
+        let payload = b"[ZoneTransfer]\r\nZoneId=3\r\n".to_vec();
+        let opts = Options { zone_identifier: Some(payload.clone()), ..Default::default() };
+
+        // 1) ZIP -> DiskSink (own.rs)
+        let arch_zip = out.join("a.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch_zip).unwrap());
+            let dt = zip::DateTime::from_date_and_time(2022, 4, 15, 10, 0, 0).unwrap();
+            let o = zip::write::SimpleFileOptions::default().last_modified_time(dt);
+            zw.start_file("hello.txt", o).unwrap();
+            zw.write_all(b"hello motw").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest_zip = out.join("out_zip");
+        extract_with(&arch_zip, &dest_zip, &opts, &mut |_| {}, &|| false).unwrap();
+        let extracted_zip = dest_zip.join("hello.txt");
+        assert_eq!(fs::read(&extracted_zip).unwrap(), b"hello motw");
+        let zip_mtime = fs::metadata(&extracted_zip).unwrap().modified().unwrap();
+        assert!(zip_mtime != std::time::SystemTime::UNIX_EPOCH);
+
+        // 2) TAR (small file) -> ParWriter (parwrite.rs)
+        let arch_tar = out.join("a.tar");
+        {
+            let mut tb = tar::Builder::new(File::create(&arch_tar).unwrap());
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(10);
+            hdr.set_mtime(fixed_secs);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "hello.txt", &b"hello motw"[..]).unwrap();
+            tb.finish().unwrap();
+        }
+        let dest_tar = out.join("out_tar");
+        extract_with(&arch_tar, &dest_tar, &opts, &mut |_| {}, &|| false).unwrap();
+        let extracted_tar = dest_tar.join("hello.txt");
+        assert_eq!(fs::metadata(&extracted_tar).unwrap().modified().unwrap(), fixed_time);
+
+        // 3) 7z -> Extractor (lib.rs)
+        let arch_7z = out.join("a.7z");
+        compress(&[src_file.clone()], &arch_7z, Format::SevenZ, 3, &mut |_| {}, &|| false).unwrap();
+        let dest_7z = out.join("out_7z");
+        extract_with(&arch_7z, &dest_7z, &opts, &mut |_| {}, &|| false).unwrap();
+        let extracted_7z = dest_7z.join("hello.txt");
+        assert_eq!(fs::metadata(&extracted_7z).unwrap().modified().unwrap(), fixed_time);
+
+        #[cfg(windows)]
+        {
+            for f in [&extracted_zip, &extracted_tar, &extracted_7z] {
+                let mut stream = f.as_os_str().to_owned();
+                stream.push(":Zone.Identifier");
+                assert_eq!(fs::read(stream).unwrap(), payload);
+            }
+        }
+
         let _ = fs::remove_dir_all(&out);
     }
 }

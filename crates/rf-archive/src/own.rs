@@ -89,6 +89,7 @@ struct Shared<'a> {
     error: Mutex<Option<anyhow::Error>>,
     /// Directories whose full ancestor chain has already been verified non-reparse.
     verified_dirs: Mutex<HashSet<PathBuf>>,
+    zone_identifier: Option<Vec<u8>>,
 }
 
 /// One extraction thread's output: writes its members straight to their final files.
@@ -256,6 +257,9 @@ impl rarchive::Sink for DiskSink<'_> {
                 return Err(self.fail(anyhow::Error::new(x.into_error()).context(format!("Yazılamadı: {}", target.display()))));
             }
         };
+        if let Some(z) = self.sh.zone_identifier.as_deref() {
+            crate::write_zone(&target, z);
+        }
         if let Some(t) = o.mtime {
             let _ = file.set_modified(t);
         }
@@ -284,6 +288,7 @@ pub(crate) fn extract(
     dest: &Path,
     only: &crate::Only,
     budget: crate::Budget,
+    zone_identifier: Option<&[u8]>,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -308,6 +313,7 @@ pub(crate) fn extract(
         current: Mutex::new(String::new()),
         error: Mutex::new(None),
         verified_dirs,
+        zone_identifier: zone_identifier.map(Vec::from),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();
