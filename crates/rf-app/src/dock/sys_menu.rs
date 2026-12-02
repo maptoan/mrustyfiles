@@ -20,8 +20,12 @@ use crate::t;
 pub enum Act {
     /// A page of Windows' Settings, or another URI the shell opens.
     Uri(&'static str),
-    /// A tool the shell starts by its file name (a console, a Control Panel file, a program on the search path).
+    /// A shell namespace / URI target opened directly by the shell.
     Open(&'static str),
+    /// A Windows tool in System32 (`.msc`, `.cpl`, `control.exe`), resolved via `GetSystemDirectoryW`.
+    System32(&'static str),
+    /// Windows Terminal (resolved via `sysprog::wt_exe`, falling back to `powershell_exe`).
+    Terminal,
     /// Windows Terminal with administrator rights (Windows shows its consent prompt: the user asked with this click).
     TerminalAdmin,
     TaskManager,
@@ -49,16 +53,16 @@ pub fn rows() -> Vec<Row> {
         r(t!("Yüklü uygulamalar"), L::AppWindow, Act::Uri("ms-settings:appsfeatures"), 0),
         r(t!("Güç seçenekleri"), L::Zap, Act::Uri("ms-settings:powersleep"), 0),
         r(t!("Sistem"), L::Monitor, Act::Uri("ms-settings:about"), 0),
-        r(t!("Aygıt Yöneticisi"), L::Cpu, Act::Open("devmgmt.msc"), 0),
-        r(t!("Ağ bağlantıları"), L::Network, Act::Open("ncpa.cpl"), 0),
-        r(t!("Disk Yönetimi"), L::HardDrive, Act::Open("diskmgmt.msc"), 0),
-        r(t!("Bilgisayar Yönetimi"), L::Server, Act::Open("compmgmt.msc"), 0),
-        r(t!("Olay Görüntüleyicisi"), L::ScrollText, Act::Open("eventvwr.msc"), 0),
-        r(t!("Hizmetler"), L::Cog, Act::Open("services.msc"), 0),
-        r(t!("Terminal"), L::Terminal, Act::Open("wt.exe"), 1),
+        r(t!("Aygıt Yöneticisi"), L::Cpu, Act::System32("devmgmt.msc"), 0),
+        r(t!("Ağ bağlantıları"), L::Network, Act::System32("ncpa.cpl"), 0),
+        r(t!("Disk Yönetimi"), L::HardDrive, Act::System32("diskmgmt.msc"), 0),
+        r(t!("Bilgisayar Yönetimi"), L::Server, Act::System32("compmgmt.msc"), 0),
+        r(t!("Olay Görüntüleyicisi"), L::ScrollText, Act::System32("eventvwr.msc"), 0),
+        r(t!("Hizmetler"), L::Cog, Act::System32("services.msc"), 0),
+        r(t!("Terminal"), L::Terminal, Act::Terminal, 1),
         r(t!("Terminal (Yönetici)"), L::ShieldCheck, Act::TerminalAdmin, 1),
         r(t!("Görev Yöneticisi"), L::Activity, Act::TaskManager, 1),
-        r(t!("Denetim Masası"), L::SlidersHorizontal, Act::Open("control.exe"), 1),
+        r(t!("Denetim Masası"), L::SlidersHorizontal, Act::System32("control.exe"), 1),
         r(t!("Windows Ayarları"), L::Settings, Act::Uri("ms-settings:"), 1),
         r(t!("rustyfiles ayarları"), L::Settings2, Act::OwnSettings, 1),
         r(t!("Dosya yöneticisi"), L::Folder, Act::Files, 2),
@@ -98,7 +102,7 @@ mod tests {
         let rows = rows();
         // (the labels are looked up in the display language of the moment: compare what does not depend on it)
         let acts: Vec<Act> = rows.iter().map(|r| r.act).collect();
-        for want in [Act::Open("devmgmt.msc"), Act::Open("diskmgmt.msc"), Act::Open("compmgmt.msc"), Act::Open("eventvwr.msc"), Act::Open("ncpa.cpl"), Act::Uri("ms-settings:appsfeatures"), Act::Uri("ms-settings:"), Act::TaskManager, Act::TerminalAdmin, Act::OwnSettings, Act::Files, Act::Power] {
+        for want in [Act::System32("devmgmt.msc"), Act::System32("diskmgmt.msc"), Act::System32("compmgmt.msc"), Act::System32("eventvwr.msc"), Act::System32("ncpa.cpl"), Act::System32("control.exe"), Act::Terminal, Act::Uri("ms-settings:appsfeatures"), Act::Uri("ms-settings:"), Act::TaskManager, Act::TerminalAdmin, Act::OwnSettings, Act::Files, Act::Power] {
             assert!(acts.contains(&want), "{want:?}");
         }
         for (i, a) in acts.iter().enumerate() {

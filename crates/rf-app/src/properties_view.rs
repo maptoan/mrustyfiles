@@ -1277,7 +1277,9 @@ impl PropsView {
                 link_button(p, "cleanup", L::Eraser, t!("Disk Temizleme…"))
                     .on_click(move |_, _, _| {
                         // cleanmgr runs as the user; only its "system files" button asks for more
-                        let _ = std::process::Command::new("cleanmgr.exe").arg(format!("/d{letter}")).spawn();
+                        if let Ok(cleanmgr) = rf_win::sysprog::system32("cleanmgr.exe") {
+                            let _ = std::process::Command::new(cleanmgr).arg(format!("/d{letter}")).spawn();
+                        }
                     })
                     .into_any_element(),
             );

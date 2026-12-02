@@ -3689,7 +3689,9 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         link_row(p, "edit-file", L::FilePen, t!("Ayar dosyasını düzenle"), Some(t!("settings.toml metin düzenleyicide açılır")), |_, _| {
             if let Some(path) = settings::path() {
                 std::thread::spawn(move || {
-                    let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+                    if let Ok(notepad) = rf_win::sysprog::system32("notepad.exe") {
+                        let _ = std::process::Command::new(notepad).arg(path).spawn();
+                    }
                 });
             }
         }),
@@ -4250,7 +4252,9 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             if let Some(d) = settings::app_dir() {
                 std::thread::spawn(move || {
                     rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
-                    let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+                    if let Ok(explorer) = rf_win::sysprog::windir("explorer.exe") {
+                        let _ = std::process::Command::new(explorer).arg(d).spawn();
+                    }
                 });
             }
         }),

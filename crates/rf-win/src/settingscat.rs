@@ -398,13 +398,42 @@ fn exec(file: &str, params: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn resolve_launch_program(program: &str) -> anyhow::Result<PathBuf> {
+    if program.is_empty() {
+        anyhow::bail!("empty settings command");
+    }
+    if rf_core::addrcmd::has_dir_part(program) {
+        if !rf_core::addrcmd::is_absolute(program) {
+            anyhow::bail!("relative settings command path rejected: {program}");
+        }
+        let p = PathBuf::from(program);
+        if crate::runcmd::is_program_file(&p) {
+            return Ok(p);
+        }
+        anyhow::bail!("settings command program not found: {program}");
+    }
+    let names = rf_core::addrcmd::candidate_names(program);
+    for name in &names {
+        if let Ok(p) = crate::sysprog::system32(name) {
+            return Ok(p);
+        }
+        if let Ok(p) = crate::sysprog::windir(name) {
+            return Ok(p);
+        }
+    }
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    crate::sysprog::resolve_on_path_excluding(&name_refs, &[])
+        .ok_or_else(|| anyhow::anyhow!("settings command program not found on trusted path: {program}"))
+}
+
 /// Opens what the entry stands for. Blocks while the system starts it: off the UI thread.
 pub fn open(launch: &Launch) -> anyhow::Result<()> {
     match launch {
         Launch::Page(page) => crate::activate::packaged(SETTINGS_APP, &format!("page={page}")),
         Launch::Control(link) => {
             let (name, page) = split_control(link);
-            exec("control.exe", &match page {
+            let control = crate::sysprog::system32("control.exe")?;
+            exec(&control.to_string_lossy(), &match page {
                 Some(p) => format!("/name {name} /page {p}"),
                 None => format!("/name {name}"),
             })
@@ -412,7 +441,8 @@ pub fn open(launch: &Launch) -> anyhow::Result<()> {
         Launch::Command(line) => {
             let line = rf_core::addrcmd::expand_vars(line, &|n| std::env::var(n).ok());
             let (program, args) = split_command(&line);
-            exec(&program, &args)
+            let resolved = resolve_launch_program(&program)?;
+            exec(&resolved.to_string_lossy(), &args)
         }
         Launch::Shell(what) => crate::shell::open(Path::new(what)),
     }

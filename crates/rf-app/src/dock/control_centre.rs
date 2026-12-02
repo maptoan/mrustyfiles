@@ -1010,8 +1010,13 @@ impl CcView {
             Quick::Project => {
                 self.closing = true;
                 std::thread::spawn(|| {
-                    if let Err(e) = std::process::Command::new("DisplaySwitch.exe").spawn() {
-                        log::warn!("control centre: Windows' project panel did not start: {e}");
+                    match rf_win::sysprog::system32("DisplaySwitch.exe") {
+                        Ok(exe) => {
+                            if let Err(e) = std::process::Command::new(exe).spawn() {
+                                log::warn!("control centre: Windows' project panel did not start: {e}");
+                            }
+                        }
+                        Err(e) => log::warn!("control centre: DisplaySwitch.exe not found: {e}"),
                     }
                 });
                 cx.defer(|cx| super::panel::close(CloseCause::Chosen, cx));

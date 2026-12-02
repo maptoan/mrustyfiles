@@ -1017,6 +1017,21 @@ impl StartView {
                 Self::open_in_shell(PathBuf::from(file));
                 self.finish(cx);
             }
+            Act::System32(file) => {
+                match rf_win::sysprog::system32(file) {
+                    Ok(path) => Self::open_in_shell(path),
+                    Err(e) => log::warn!("sys_menu: {file} not found: {e}"),
+                }
+                self.finish(cx);
+            }
+            Act::Terminal => {
+                if let Some(path) = rf_win::sysprog::wt_exe().or_else(|| rf_win::sysprog::powershell_exe().ok()) {
+                    Self::open_in_shell(path);
+                } else {
+                    log::warn!("sys_menu: neither Windows Terminal nor PowerShell found");
+                }
+                self.finish(cx);
+            }
             Act::TerminalAdmin => self.launch_app_as_admin(AppEntry { name: "Terminal".to_string(), id: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string() }, cx),
             Act::TaskManager => {
                 super::actions::open_task_manager();

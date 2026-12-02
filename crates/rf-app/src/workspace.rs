@@ -5361,7 +5361,17 @@ pub fn edit_in_text_editor(paths: Vec<PathBuf>, editor: String) {
             return;
         }
         let notepad = editor.is_empty() || Path::new(&editor).file_name().is_some_and(|n| n.eq_ignore_ascii_case("notepad.exe"));
-        let program = if editor.is_empty() { "notepad.exe".to_string() } else { editor };
+        let program = if editor.is_empty() {
+            match rf_win::sysprog::system32("notepad.exe") {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("edit in text editor (notepad.exe): {e}");
+                    return;
+                }
+            }
+        } else {
+            PathBuf::from(editor)
+        };
         let runs: Vec<Vec<PathBuf>> = if notepad { files.into_iter().take(20).map(|f| vec![f]).collect() } else { vec![files] };
         for run in runs {
             // (the folder of the first file is the editor's working folder, as Explorer gives it)
@@ -5372,15 +5382,19 @@ pub fn edit_in_text_editor(paths: Vec<PathBuf>, editor: String) {
                 cmd.current_dir(d);
             }
             if let Err(e) = cmd.spawn() {
-                log::warn!("edit in text editor ({program}): {e}");
+                log::warn!("edit in text editor ({}): {e}", program.display());
                 return;
             }
         }
     });
 }
 
+fn has_cmd_metachar(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '&' | '|' | '<' | '>' | '^' | '%' | '!' | '(' | ')' | '"' | '\r' | '\n'))
+}
+
 /// Drop onto a sidebar entry / breadcrumb segment: Explorer rules (same volume = move).
-/// Opens `dir` in the user's editor (`ide` path, else VS Code's `code` launcher).
+/// Opens `dir` in the user's editor (`ide` path, else VS Code resolved from trusted `PATH`).
 pub fn open_in_ide(dir: PathBuf, ide: String) {
     std::thread::spawn(move || {
         use std::os::windows::process::CommandExt;
@@ -5389,8 +5403,32 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
             // "automatic": the first of the editors we know that is installed (`rf_win::editors`; looked for here, on this thread)
             match rf_win::editors::installed().first() {
                 Some(editor) => std::process::Command::new(&editor.exe).arg(&dir).spawn(),
-                // none of them: `code` on the PATH, as it always was (a .cmd launcher: through cmd, without a console window)
-                None => std::process::Command::new("cmd").args(["/c", "code", "."]).current_dir(&dir).creation_flags(CREATE_NO_WINDOW).spawn(),
+                None => match rf_win::sysprog::resolve_on_path_excluding(&["Code.exe", "code.cmd"], &[&dir]) {
+                    Some(found) if found.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cmd")) => {
+                        let direct_exe = found.parent().and_then(|p| p.parent()).map(|root| root.join("Code.exe"));
+                        if let Some(code_exe) = direct_exe.filter(|p| rf_win::runcmd::is_program_file(p)) {
+                            std::process::Command::new(code_exe).arg(&dir).spawn()
+                        } else if has_cmd_metachar(&dir.to_string_lossy()) {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "directory path contains cmd metacharacters; refusing .cmd launch",
+                            ))
+                        } else {
+                            match rf_win::sysprog::system32("cmd.exe") {
+                                Ok(cmd_exe) => std::process::Command::new(cmd_exe)
+                                    .args(["/c"])
+                                    .arg(&found)
+                                    .arg(".")
+                                    .current_dir(&dir)
+                                    .creation_flags(CREATE_NO_WINDOW)
+                                    .spawn(),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                    Some(code_exe) => std::process::Command::new(code_exe).arg(&dir).spawn(),
+                    None => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no VS Code executable found on trusted PATH")),
+                },
             }
         } else {
             std::process::Command::new(&ide).arg(&dir).spawn()

@@ -40,6 +40,7 @@ pub mod fastrecycle;
 pub mod fileops;
 pub mod foldersize;
 pub mod sysparams;
+pub mod sysprog;
 pub mod overlays;
 pub mod press_activate;
 pub mod syncroots;

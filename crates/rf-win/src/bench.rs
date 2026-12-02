@@ -74,8 +74,9 @@ pub struct App {
 /// The other file managers installed here (Explorer always is).
 pub fn detect() -> Vec<App> {
     let mut out = Vec::new();
-    let windir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    out.push(App { kind: AppKind::Explorer, exe: windir.join("explorer.exe"), env: Vec::new() });
+    if let Ok(explorer) = crate::sysprog::windir("explorer.exe") {
+        out.push(App { kind: AppKind::Explorer, exe: explorer, env: Vec::new() });
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         // Files (Store / sideloaded): its app execution alias
         let aliases = local.join(r"Microsoft\WindowsApps");

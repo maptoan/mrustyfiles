@@ -185,24 +185,21 @@ fn open_terminal_here(dir: &Path) -> anyhow::Result<()> {
         None => false,
     };
     if !wt {
-        std::process::Command::new(powershell()).current_dir(dir).spawn()?;
+        std::process::Command::new(powershell()?).current_dir(dir).spawn()?;
     }
     Ok(())
 }
 
 /// Windows Terminal by its full path (the app alias Windows puts in the user's WindowsApps folder), `None` when it is not installed.
 ///
-/// The programs are named by their full paths: a bare name is looked for in more places than Windows' own (issue 422).
+/// See [`crate::sysprog::wt_exe`] for the same-user trust boundary note on `%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe`.
 fn windows_terminal() -> Option<std::path::PathBuf> {
-    let p = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\WindowsApps\wt.exe");
-    // (the alias is a reparse point of its own kind: looked at itself, not followed)
-    std::fs::symlink_metadata(&p).is_ok().then_some(p)
+    crate::sysprog::wt_exe()
 }
 
-/// Windows PowerShell by its full path in the Windows folder (see [`windows_terminal`] for why).
-fn powershell() -> std::path::PathBuf {
-    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+/// Windows PowerShell by its full path via `GetSystemDirectoryW` (see [`windows_terminal`] for why).
+fn powershell() -> std::io::Result<std::path::PathBuf> {
+    crate::sysprog::powershell_exe()
 }
 
 /// A folder for Windows Terminal's `-d`: Windows Terminal reads `;` as a separator of its own, even inside an argument; `\;` is its
@@ -256,7 +253,7 @@ fn open_terminal_admin_here(dir: &Path) -> anyhow::Result<()> {
     match first {
         Ok(()) => Ok(()),
         Err(e) if declined(&e) => Ok(()),
-        Err(_) => match run(&powershell().to_string_lossy(), &powershell_args(dir)) {
+        Err(_) => match run(&powershell()?.to_string_lossy(), &powershell_args(dir)) {
             Ok(()) => Ok(()),
             Err(e) if declined(&e) => Ok(()),
             Err(e) => Err(e.into()),
@@ -368,8 +365,9 @@ mod tests {
         // Windows Terminal's separator is escaped
         assert_eq!(super::terminal_args(Path::new(r"C:\a;b")), r#"-d "C:\a\;b""#);
         // and the programs are named by their full paths
-        assert!(super::powershell().is_absolute());
-        assert!(super::powershell().ends_with(r"WindowsPowerShell\v1.0\powershell.exe"));
+        let ps = super::powershell().expect("powershell.exe");
+        assert!(ps.is_absolute());
+        assert!(ps.ends_with(r"WindowsPowerShell\v1.0\powershell.exe"));
     }
 }
 

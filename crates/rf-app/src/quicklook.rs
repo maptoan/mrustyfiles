@@ -66,7 +66,9 @@ fn start() -> bool {
     if let Some(exe) = desktop_exe() {
         return std::process::Command::new(exe).spawn().is_ok();
     }
-    store_installed() && std::process::Command::new("explorer.exe").arg(format!(r"shell:AppsFolder\{STORE_AUMID}")).spawn().is_ok()
+    store_installed()
+        && rf_win::sysprog::windir("explorer.exe")
+            .is_ok_and(|ex| std::process::Command::new(ex).arg(format!(r"shell:AppsFolder\{STORE_AUMID}")).spawn().is_ok())
 }
 
 /// The Store package is installed for this user (its key in the package repository). Asking Explorer for a package that is not

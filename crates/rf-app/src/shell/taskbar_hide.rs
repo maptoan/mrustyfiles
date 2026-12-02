@@ -151,7 +151,11 @@ fn stale_check() {
             return;
         }
         log::warn!("taskbar hiding: the setting is off but an earlier run left a record of hidden windows; undoing it");
-        let cfg = Config { state_dir: dir, guard_exe: taskbar_hide::guard_next_to_exe(), band_px: None, band_known: false };
+        let Some(guard_exe) = taskbar_hide::guard_next_to_exe() else {
+            log::warn!("taskbar hiding: cannot locate current executable directory; skipping stale check");
+            return;
+        };
+        let cfg = Config { state_dir: dir, guard_exe, band_px: None, band_known: false };
         match TaskbarHider::start(cfg) {
             Ok(hider) => hider.finish(Duration::from_secs(10)),
             Err(e) => log::warn!("taskbar hiding: the earlier run's record could not be undone: {e}"),
@@ -171,7 +175,12 @@ fn start(cx: &mut App) {
     // The bottom edge waits for the dock's word: a hider that starts before the dock has said what its band is would give the whole
     // monitor to maximised windows over the dock and set the work area a second time when the band arrives.
     let band = current_band();
-    let cfg = Config { state_dir, guard_exe: taskbar_hide::guard_next_to_exe(), band_px: band.flatten(), band_known: band.is_some() };
+    let Some(guard_exe) = taskbar_hide::guard_next_to_exe() else {
+        log::warn!("taskbar hiding: cannot locate current executable directory; nothing is hidden");
+        crate::dock::parts_status::note(Part::Taskbar, Some(parts::Why::RecordNotSaved));
+        return;
+    };
+    let cfg = Config { state_dir, guard_exe, band_px: band.flatten(), band_known: band.is_some() };
     match TaskbarHider::start(cfg) {
         Ok(hider) => {
             hider.set_wanted(true);

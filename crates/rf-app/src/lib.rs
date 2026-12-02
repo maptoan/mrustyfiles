@@ -329,7 +329,10 @@ impl FileLock {
 fn grant_app_packages(dir: &std::path::Path) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("icacls")
+    let Ok(icacls) = rf_win::sysprog::system32("icacls.exe") else {
+        return;
+    };
+    let _ = std::process::Command::new(icacls)
         .arg(dir)
         .args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)"])
         .stdout(std::process::Stdio::null())
@@ -350,7 +353,7 @@ mod grant_tests {
         // the file copied in after inherits the grant; SDDL (SIDs, not localized names):
         // AC is ALL APPLICATION PACKAGES, S-1-15-2-2 ALL RESTRICTED APPLICATION PACKAGES
         let saved = std::env::temp_dir().join(format!("rf-grant-{}.acl", std::process::id()));
-        std::process::Command::new("icacls").arg(&file).arg("/save").arg(&saved).output().unwrap();
+        std::process::Command::new(rf_win::sysprog::system32("icacls.exe").unwrap()).arg(&file).arg("/save").arg(&saved).output().unwrap();
         let raw = std::fs::read(&saved).unwrap();
         let words: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let sddl = String::from_utf16_lossy(&words);
@@ -751,7 +754,9 @@ pub fn main() {
                     rf_win::default_fm::note_forward(&arg);
                     rf_win::handover::trace("main: handed to Explorer, this process ends");
                     rf_win::explorer_catch::quiet_for(std::time::Duration::from_secs(5));
-                    let _ = std::process::Command::new("explorer.exe").arg(&arg).spawn();
+                    if let Ok(explorer) = rf_win::sysprog::windir("explorer.exe") {
+                        let _ = std::process::Command::new(explorer).arg(&arg).spawn();
+                    }
                     return;
                 }
                 if shell_namespace {

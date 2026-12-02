@@ -119,8 +119,8 @@ pub fn normalize_lexical(p: &Path) -> PathBuf {
 ///
 /// * A quoted first part is the program (`"C:\Program Files\x\a.exe" /s` -> `C:\Program Files\x\a.exe`, `/s`).
 /// * Otherwise the first word is the program (`cmd /k dir` -> `cmd`, `/k dir`).
-/// * A full path (`C:\...`) that was not quoted may contain spaces, as CreateProcess allows: the readings that stop at each later
-///   space follow the first word, and the whole text as a program with no arguments comes last.
+/// * A full path (`C:\...`) that was not quoted may contain spaces, as CreateProcess allows: readings are ordered from longest to
+///   shortest so callers that check candidates prefer the most specific path over a shorter planted prefix (TRUNG-10).
 ///
 /// The arguments are left exactly as typed (nothing is expanded or re-quoted).
 pub fn split_command(text: &str) -> Vec<CommandLine> {
@@ -158,8 +158,62 @@ pub fn split_command(text: &str) -> Vec<CommandLine> {
             }
             at = next;
         }
+        out.reverse();
     }
     out.dedup();
+    out
+}
+
+/// Result of selecting the longest valid reading from `split_command` candidates (TRUNG-10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingChoice<T> {
+    pub chosen: T,
+    /// Shorter readings that also matched an existing executable (unquoted path with spaces).
+    pub shorter_ambiguous: Vec<String>,
+}
+
+/// Evaluates all `readings` and picks the one with the longest `program` that `resolve` accepts.
+/// Also collects any shorter `program` readings that `resolve` accepted so the caller can warn.
+pub fn pick_longest_reading<T>(readings: &[CommandLine], mut resolve: impl FnMut(&CommandLine) -> Option<T>) -> Option<ReadingChoice<T>> {
+    let mut matches: Vec<(usize, &CommandLine, T)> = Vec::new();
+    for (i, r) in readings.iter().enumerate() {
+        if let Some(val) = resolve(r) {
+            matches.push((i, r, val));
+        }
+    }
+    if matches.is_empty() {
+        return None;
+    }
+    let best_pos = matches
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (i, r, _))| (r.program.len(), std::cmp::Reverse(*i)))
+        .map(|(pos, _)| pos)?;
+    let best_len = matches[best_pos].1.program.len();
+    let shorter_ambiguous: Vec<String> = matches
+        .iter()
+        .enumerate()
+        .filter(|(pos, (_, r, _))| *pos != best_pos && r.program.len() < best_len)
+        .map(|(_, (_, r, _))| r.program.clone())
+        .collect();
+    let (_, _, chosen) = matches.swap_remove(best_pos);
+    Some(ReadingChoice { chosen, shorter_ambiguous })
+}
+
+/// Filters raw `PATH`-like directory strings: trims quotes/whitespace, rejects empty and relative
+/// entries (including `.`, `.\bin`, and drive-relative `C:cmd`), and deduplicates case-insensitively.
+pub fn filter_search_dirs(raw_dirs: &[&str]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for raw in raw_dirs {
+        let s = raw.trim().trim_matches('"').trim();
+        if s.is_empty() || !is_absolute(s) {
+            continue;
+        }
+        let key = s.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if !out.iter().any(|existing| existing.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase() == key) {
+            out.push(PathBuf::from(s));
+        }
+    }
     out
 }
 
@@ -279,23 +333,60 @@ mod tests {
     }
 
     #[test]
-    fn an_unquoted_full_path_with_spaces_gives_longer_readings_after_the_first_word() {
+    fn an_unquoted_full_path_with_spaces_gives_longest_reading_first() {
         let r = split_command(r"C:\Program Files\Git\git.exe status -s");
         assert_eq!(
             r,
             vec![
-                cl(r"C:\Program", r"Files\Git\git.exe status -s"),
-                cl(r"C:\Program Files\Git\git.exe", "status -s"),
-                cl(r"C:\Program Files\Git\git.exe status", "-s"),
                 cl(r"C:\Program Files\Git\git.exe status -s", ""),
+                cl(r"C:\Program Files\Git\git.exe status", "-s"),
+                cl(r"C:\Program Files\Git\git.exe", "status -s"),
+                cl(r"C:\Program", r"Files\Git\git.exe status -s"),
             ]
         );
         // a name that is not a full path has one reading only
         assert_eq!(split_command("my program here"), vec![cl("my", "program here")]);
         assert_eq!(split_command(r"tools\x.exe a b"), vec![cl(r"tools\x.exe", "a b")]);
         // several spaces in a row, trailing space
-        assert_eq!(split_command("C:\\a  b\\x.exe  /s").first(), Some(&cl("C:\\a", "b\\x.exe  /s")));
+        assert_eq!(split_command("C:\\a  b\\x.exe  /s").last(), Some(&cl("C:\\a", "b\\x.exe  /s")));
         assert!(split_command("C:\\a  b\\x.exe  /s").contains(&cl("C:\\a  b\\x.exe", "/s")));
+    }
+
+    #[test]
+    fn pick_longest_reading_chooses_longest_and_warns_on_shorter_candidates() {
+        let readings = split_command(r"C:\Program Files\App\app.exe /q");
+        let choice = pick_longest_reading(&readings, |r| {
+            if r.program == r"C:\Program" || r.program == r"C:\Program Files\App\app.exe" {
+                Some(r.clone())
+            } else {
+                None
+            }
+        })
+        .expect("should resolve");
+        assert_eq!(choice.chosen, cl(r"C:\Program Files\App\app.exe", "/q"));
+        assert_eq!(choice.shorter_ambiguous, vec![r"C:\Program".to_string()]);
+    }
+
+    #[test]
+    fn filter_search_dirs_rejects_empty_and_relative_entries() {
+        let dirs = filter_search_dirs(&[
+            "",
+            "   ",
+            ".",
+            r".\bin",
+            r"relative\tools",
+            "C:cmd",
+            r"C:\Windows\System32",
+            r"c:\windows\system32\",
+            r"\\server\share\bin",
+        ]);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from(r"C:\Windows\System32"),
+                PathBuf::from(r"\\server\share\bin"),
+            ]
+        );
     }
 
     #[test]

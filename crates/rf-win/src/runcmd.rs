@@ -32,33 +32,43 @@ pub fn is_program_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p).map(|m| !m.is_dir()).unwrap_or(false)
 }
 
-/// The folders a bare program name is searched in, in order: System32, the Windows folder, `PATH`, the app execution aliases.
+/// True when `p` ends in one of `addrcmd::EXEC_EXTS` (`com`, `exe`, `bat`, `cmd`).
+pub fn has_exec_ext(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| addrcmd::EXEC_EXTS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
+}
+
+/// The folders a bare program name is searched in, in order: System32, the Windows folder, `PATH`
+/// (expanded, absolute, canonicalized, excluding `cwd` and `exe_dir`), and the app execution aliases.
 pub fn search_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut add = |d: PathBuf| {
-        if !d.as_os_str().is_empty() && !dirs.iter().any(|x| same_path(x, &d)) {
+    let mut add_unique = |d: PathBuf| {
+        if !d.as_os_str().is_empty() && !dirs.iter().any(|x| x == &d) {
             dirs.push(d);
         }
     };
-    if let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
-        add(root.join("System32"));
-        add(root);
+    if let Ok(sys32) = crate::sysprog::system32_dir() {
+        add_unique(std::fs::canonicalize(&sys32).unwrap_or(sys32));
+    }
+    if let Ok(win) = crate::sysprog::windir_dir() {
+        add_unique(std::fs::canonicalize(&win).unwrap_or(win));
     }
     if let Some(path) = std::env::var_os("PATH") {
-        for d in std::env::split_paths(&path) {
-            // an entry may be quoted or hold a %VAR%
-            let s = d.to_string_lossy().trim_matches('"').to_string();
-            add(PathBuf::from(addrcmd::expand_vars(&s, &|n| std::env::var(n).ok())));
+        let raw_owned: Vec<String> = std::env::split_paths(&path).map(|d| d.to_string_lossy().into_owned()).collect();
+        let raw_refs: Vec<&str> = raw_owned.iter().map(String::as_str).collect();
+        for d in crate::sysprog::filter_dirs_excluding(&raw_refs, &[]) {
+            add_unique(d);
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        add(local.join(r"Microsoft\WindowsApps"));
+        let aliases = local.join(r"Microsoft\WindowsApps");
+        let alias_s = aliases.to_string_lossy().into_owned();
+        for d in crate::sysprog::filter_dirs_excluding(&[alias_s.as_str()], &[]) {
+            add_unique(d);
+        }
     }
     dirs
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy().trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
 }
 
 /// The `App Paths` entry of `exe_name` (`wt.exe`): its default value, current user first. Read-only.
@@ -69,7 +79,10 @@ fn app_paths_lookup(exe_name: &str) -> Option<PathBuf> {
         let Ok(v) = k.get_string("") else { continue };
         let v = addrcmd::expand_vars(v.trim().trim_matches('"'), &|n| std::env::var(n).ok());
         if !v.is_empty() {
-            return Some(PathBuf::from(v));
+            let path = PathBuf::from(v);
+            if has_exec_ext(&path) {
+                return Some(path);
+            }
         }
     }
     None
@@ -89,10 +102,10 @@ pub fn find_with(
     app_paths: &dyn Fn(&str) -> Option<PathBuf>,
     is_file: &dyn Fn(&Path) -> bool,
 ) -> Option<Found> {
-    for r in readings {
+    let choice = addrcmd::pick_longest_reading(readings, |r| {
         let program = addrcmd::expand_vars(r.program.trim(), &|n| std::env::var(n).ok());
         if program.is_empty() {
-            continue;
+            return None;
         }
         let hit = if addrcmd::has_dir_part(&program) {
             let base = if addrcmd::is_absolute(&program) { PathBuf::from(&program) } else { work_dir.join(&program) };
@@ -103,13 +116,18 @@ pub fn find_with(
             dirs.iter()
                 .flat_map(|d| names.iter().map(move |n| d.join(n)))
                 .find(|p| is_file(p))
-                .or_else(|| app_paths(&addrcmd::app_paths_name(&program)).filter(|p| is_file(p)))
+                .or_else(|| app_paths(&addrcmd::app_paths_name(&program)).filter(|p| has_exec_ext(p) && is_file(p)))
         };
-        if let Some(exe) = hit {
-            return Some(Found { exe, args: r.args.clone() });
-        }
+        hit.map(|exe| Found { exe, args: r.args.clone() })
+    })?;
+    if !choice.shorter_ambiguous.is_empty() {
+        log::warn!(
+            "runcmd: unquoted command matched shorter candidate(s) {:?} as well as {}; wrap the program path in quotes \"...\"",
+            choice.shorter_ambiguous,
+            choice.chosen.exe.display()
+        );
     }
-    None
+    Some(choice.chosen)
 }
 
 /// What starting a program came to.
@@ -276,6 +294,38 @@ mod tests {
         assert_eq!(find_with(&[cl("prog", "")], &t.0, &[], &gone, &is_program_file), None);
         // not found at all
         assert_eq!(find_with(&[cl("nothing-like-this", "")], &t.0, &[], &|_| None, &is_program_file), None);
+    }
+
+    #[test]
+    fn app_paths_rejects_non_exec_extensions() {
+        let t = Temp::new("apppaths-ext");
+        for bad in ["Reg\\prog.vbs", "Reg\\prog.js", "Reg\\prog.txt", "Reg\\prog"] {
+            let p = t.file(bad);
+            assert_eq!(
+                find_with(&[cl("prog", "")], &t.0, &[], &|_| Some(p.clone()), &is_program_file),
+                None,
+                "should reject {bad}"
+            );
+        }
+        for good in ["Reg\\prog.com", "Reg\\prog.exe", "Reg\\prog.bat", "Reg\\prog.cmd"] {
+            let p = t.file(good);
+            assert_eq!(
+                find_with(&[cl("prog", "")], &t.0, &[], &|_| Some(p.clone()), &is_program_file).map(|f| f.exe),
+                Some(p),
+                "should accept {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn unquoted_path_picks_longest_reading_when_shorter_exists() {
+        let t = Temp::new("longest");
+        let _planted = t.file("My.exe");
+        let real = t.file(r"My Tools\app.exe");
+        let cmd = format!(r"{}\My Tools\app.exe /flag", t.0.display());
+        let readings = rf_core::addrcmd::split_command(&cmd);
+        let found = find_with(&readings, &t.0, &[], &|_| None, &is_program_file);
+        assert_eq!(found, Some(Found { exe: real, args: "/flag".into() }));
     }
 
     #[test]

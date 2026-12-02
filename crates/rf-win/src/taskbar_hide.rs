@@ -96,9 +96,9 @@ pub struct Config {
     pub band_known: bool,
 }
 
-/// Where the guard is expected: next to the running program.
-pub fn guard_next_to_exe() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(GUARD_FILE))).unwrap_or_else(|| PathBuf::from(GUARD_FILE))
+/// Where the guard is expected: next to the running program (`None` if `current_exe()` fails; never falls back to a bare name).
+pub fn guard_next_to_exe() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(GUARD_FILE)))
 }
 
 fn now_ms() -> u64 {
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn the_guard_is_expected_next_to_the_program() {
-        let p = guard_next_to_exe();
+        let p = guard_next_to_exe().expect("current_exe has a parent directory");
         assert_eq!(p.file_name().and_then(|n| n.to_str()), Some(GUARD_FILE));
     }
 

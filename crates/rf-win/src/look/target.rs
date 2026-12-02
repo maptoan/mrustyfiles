@@ -182,7 +182,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, b"x").unwrap();
-        std::process::Command::new("explorer.exe").arg(format!("/select,{}", file.display())).spawn().unwrap();
+        std::process::Command::new(crate::sysprog::windir("explorer.exe").unwrap()).arg(format!("/select,{}", file.display())).spawn().unwrap();
         let start = std::time::Instant::now();
         let mut got = None;
         while start.elapsed().as_secs() < 15 && got.is_none() {
