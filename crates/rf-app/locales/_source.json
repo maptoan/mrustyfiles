@@ -14577,5 +14577,17 @@
   "key": "en:Password removed from pinned URL",
   "tr": "Sabitlenen URLdeki parola gizlendi",
   "en": "Password removed from pinned URL"
+ },
+ {
+  "id": "5e142c42",
+  "key": "en:Allow in-process preview handler fallback",
+  "tr": "Önizleyici işlem içi yedeğine izin ver",
+  "en": "Allow in-process preview handler fallback"
+ },
+ {
+  "id": "c93d738a",
+  "key": "en:When off, only isolated prevhost.exe preview handlers run; some legacy handlers may not load",
+  "tr": "Kapatıldığında yalnızca izole prevhost.exe önizleyicileri çalışır; bazı eski önizleyiciler açılmayabilir",
+  "en": "When off, only isolated prevhost.exe preview handlers run; some legacy handlers may not load"
  }
 ]

@@ -1,15 +1,22 @@
 //! Single-instance plumbing: the first process owns a named mutex and serves a named pipe;
 //! later launches forward their arguments (paths) through the pipe and exit.
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, GENERIC_WRITE, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE,
+    GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
+    PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
-use windows::Win32::System::Threading::{CreateMutexW, INFINITE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, INFINITE, OpenMutexW, ReleaseMutex, ResetEvent, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows::core::PCWSTR;
 
 use crate::wide::wide;
@@ -226,47 +233,203 @@ pub fn serve(on_message: impl Fn(String) + Send + Sync + 'static) {
     serve_app(&instance_name(), on_message)
 }
 
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const MAX_READ_THREADS: usize = 16;
+
+struct EventGuard(HANDLE);
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct Semaphore {
+    permits: std::sync::Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+struct Permit(std::sync::Arc<Semaphore>);
+
+impl Semaphore {
+    fn new(max: usize) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            permits: std::sync::Mutex::new(max),
+            ready: std::sync::Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &std::sync::Arc<Self>) -> Permit {
+        let mut count = self.permits.lock().unwrap();
+        while *count == 0 {
+            count = self.ready.wait(count).unwrap();
+        }
+        *count -= 1;
+        Permit(self.clone())
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        *self.permits.lock().unwrap()
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut count = self.0.permits.lock().unwrap();
+        *count += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+fn create_pipe(pipe_name: &str, first: bool, sd: &crate::statepipe::OwnedSd) -> Option<HANDLE> {
+    let w = wide(pipe_name);
+    let mut open_mode = PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED;
+    if first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let attrs = sd.as_attrs();
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(w.as_ptr()),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            0,
+            64 * 1024,
+            0,
+            Some(&attrs),
+        )
+    };
+    if pipe.is_invalid() { None } else { Some(pipe) }
+}
+
+fn connect_overlapped(pipe: HANDLE) -> bool {
+    let Ok(ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        return false;
+    };
+    let _ev = EventGuard(ev);
+    let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+    match unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) } {
+        Ok(()) => true,
+        // ERROR_NO_DATA: client connected, wrote, and closed its handle before ConnectNamedPipe ran; buffered bytes remain readable.
+        Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() || e.code() == ERROR_NO_DATA.to_hresult() => true,
+        Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+            if unsafe { WaitForSingleObject(ev, INFINITE) } != WAIT_OBJECT_0 {
+                unsafe {
+                    let _ = CancelIoEx(pipe, Some(&ov));
+                }
+                let mut transferred = 0u32;
+                let _ = unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, true) };
+                return false;
+            }
+            let mut transferred = 0u32;
+            match unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, false) } {
+                Ok(()) => true,
+                Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => true,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+fn read_pipe_with_timeout(pipe: HANDLE, timeout: std::time::Duration) -> Vec<u8> {
+    let Ok(ev) = (unsafe { CreateEventW(None, true, false, None) }) else {
+        return Vec::new();
+    };
+    let _ev = EventGuard(ev);
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut total = Vec::new();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let wait_ms = rem.as_millis().min(u32::MAX as u128).max(1) as u32;
+        unsafe {
+            let _ = ResetEvent(ev);
+        }
+        let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+        let mut n = 0u32;
+        match unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut n), Some(&mut ov)) } {
+            Ok(()) => {
+                if n == 0 {
+                    break;
+                }
+                total.extend_from_slice(&buf[..n as usize]);
+            }
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                if unsafe { WaitForSingleObject(ev, wait_ms) } != WAIT_OBJECT_0 {
+                    unsafe {
+                        let _ = CancelIoEx(pipe, Some(&ov));
+                        let _ = GetOverlappedResult(pipe, &ov, &mut n, true);
+                    }
+                    break;
+                }
+                if unsafe { GetOverlappedResult(pipe, &ov, &mut n, false) }.is_err() || n == 0 {
+                    break;
+                }
+                total.extend_from_slice(&buf[..n as usize]);
+            }
+            Err(_) => break,
+        }
+        if total.len() > 64 * 1024 {
+            break;
+        }
+    }
+    total
+}
+
 /// [`serve`] for another application of the bundle.
 pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static) {
+    let Some(sd) = crate::statepipe::current_user_only_sd() else {
+        log::error!("single instance pipe failed: could not build current-user security descriptor");
+        return;
+    };
     let on_message = std::sync::Arc::new(on_message);
     let (_, pipe_name) = names_for(app);
     std::thread::Builder::new()
         .name("rf-instance-pipe".into())
         .spawn(move || {
-            let w = wide(&pipe_name);
-            let make = || unsafe { CreateNamedPipeW(PCWSTR(w.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, None) };
-            let mut listening = make();
+            let sem = Semaphore::new(MAX_READ_THREADS);
+            let mut listening = create_pipe(&pipe_name, true, &sd);
+            if listening.is_none() {
+                log::error!(
+                    "single instance pipe failed on initial create (pipe may already be claimed by another same-user process): {:?}",
+                    unsafe { GetLastError() }
+                );
+                return;
+            }
             loop {
-                let pipe = listening;
-                if pipe.is_invalid() {
+                let Some(pipe) = listening else {
                     log::warn!("single instance pipe failed");
                     return;
-                }
-                unsafe {
-                    let _ = ConnectNamedPipe(pipe, None);
+                };
+                if !connect_overlapped(pipe) {
+                    listening = create_pipe(&pipe_name, false, &sd);
+                    unsafe {
+                        let _ = CloseHandle(pipe);
+                    }
+                    continue;
                 }
                 // The NEXT instance is made before this client is served: while this one is read and closed there is always a pipe
                 // of this name (busy for a moment, which a sender waits out; never gone, which a sender takes for "nobody there").
-                listening = make();
-                // Read each client on its own thread so a stalled client can't block the next one.
+                listening = create_pipe(&pipe_name, false, &sd);
+                // Acquire semaphore permit before spawning so stalled clients cannot cause unbounded thread growth.
+                let permit = sem.acquire();
                 let raw = pipe.0 as isize;
                 let cb = on_message.clone();
-                std::thread::spawn(move || unsafe {
+                std::thread::spawn(move || {
+                    let _permit = permit;
                     let pipe = HANDLE(raw as *mut _);
-                    let mut buf = vec![0u8; 16 * 1024];
-                    let mut total = Vec::new();
-                    loop {
-                        let mut n = 0u32;
-                        if ReadFile(pipe, Some(&mut buf), Some(&mut n), None).is_err() || n == 0 {
-                            break;
-                        }
-                        total.extend_from_slice(&buf[..n as usize]);
-                        if total.len() > 64 * 1024 {
-                            break;
-                        }
+                    let total = read_pipe_with_timeout(pipe, READ_TIMEOUT);
+                    unsafe {
+                        let _ = DisconnectNamedPipe(pipe);
+                        let _ = CloseHandle(pipe);
                     }
-                    let _ = DisconnectNamedPipe(pipe);
-                    let _ = CloseHandle(pipe);
                     for line in String::from_utf8_lossy(&total).lines() {
                         cb(line.to_string());
                     }
@@ -402,5 +565,121 @@ mod app_tests {
         };
         dies.join().unwrap();
         assert!(wait_until_gone(&what));
+    }
+
+    #[test]
+    fn pipe_dacl_allows_only_current_user_system_and_admins() {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
+        use windows::Win32::Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce,
+            GetAclInformation, PSECURITY_DESCRIPTOR, PSID,
+        };
+        use windows::core::PWSTR;
+
+        let sd = crate::statepipe::current_user_only_sd().expect("sd");
+        let pipe_name = format!(r"\\.\pipe\rf-test-dacl-{}", std::process::id());
+        let pipe = create_pipe(&pipe_name, true, &sd).expect("first pipe");
+        // FILE_FLAG_FIRST_PIPE_INSTANCE must reject a second first-instance handle on the same name.
+        assert!(create_pipe(&pipe_name, true, &sd).is_none());
+
+        unsafe {
+            let mut dacl: *mut ACL = std::ptr::null_mut();
+            let mut psd = PSECURITY_DESCRIPTOR::default();
+            GetSecurityInfo(
+                pipe,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(&mut dacl),
+                None,
+                Some(&mut psd),
+            )
+            .ok().expect("GetSecurityInfo");
+            assert!(!dacl.is_null());
+
+            let mut info = ACL_SIZE_INFORMATION::default();
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+            .expect("GetAclInformation");
+            assert_eq!(info.AceCount, 3);
+
+            let me = crate::dock::startuser::current_sid().expect("current_sid");
+            let mut sids = Vec::new();
+            for i in 0..info.AceCount {
+                let mut ace_ptr = std::ptr::null_mut();
+                GetAce(dacl, i, &mut ace_ptr).expect("GetAce");
+                let ace = &*(ace_ptr as *const ACCESS_ALLOWED_ACE);
+                let sid_ptr = PSID((&ace.SidStart as *const u32).cast_mut().cast());
+                let mut text = PWSTR::null();
+                ConvertSidToStringSidW(sid_ptr, &mut text).expect("ConvertSidToStringSidW");
+                sids.push(text.to_string().unwrap());
+                let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+            }
+            assert!(sids.contains(&me), "missing user sid {me} in {sids:?}");
+            assert!(sids.contains(&"S-1-5-18".to_string()), "missing SYSTEM in {sids:?}");
+            assert!(sids.contains(&"S-1-5-32-544".to_string()), "missing BA in {sids:?}");
+
+            let _ = LocalFree(Some(HLOCAL(psd.0)));
+            let _ = CloseHandle(pipe);
+        }
+    }
+
+    #[test]
+    fn read_pipe_times_out_when_client_stalls() {
+        let sd = crate::statepipe::current_user_only_sd().expect("sd");
+        let pipe_name = format!(r"\\.\pipe\rf-test-timeout-{}", std::process::id());
+        let pipe = create_pipe(&pipe_name, true, &sd).expect("pipe");
+        let w = wide(&pipe_name);
+        let client = unsafe {
+            CreateFileW(
+                PCWSTR(w.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }
+        .expect("client connect");
+        assert!(connect_overlapped(pipe));
+        let started = std::time::Instant::now();
+        let data = read_pipe_with_timeout(pipe, std::time::Duration::from_millis(80));
+        assert!(data.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_millis(400));
+        unsafe {
+            let _ = CloseHandle(client);
+            let _ = DisconnectNamedPipe(pipe);
+            let _ = CloseHandle(pipe);
+        }
+    }
+
+    #[test]
+    fn semaphore_bounds_concurrent_permits() {
+        let sem = Semaphore::new(2);
+        assert_eq!(sem.available(), 2);
+        let p1 = sem.acquire();
+        assert_eq!(sem.available(), 1);
+        let p2 = sem.acquire();
+        assert_eq!(sem.available(), 0);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sem2 = sem.clone();
+        let waiter = std::thread::spawn(move || {
+            let _p3 = sem2.acquire();
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        drop(p1);
+        rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        waiter.join().unwrap();
+        drop(p2);
+        assert_eq!(sem.available(), 2);
     }
 }

@@ -2153,6 +2153,16 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Önizlemenin altında türü, boyutu, tarihleri ve konumu gösterir")),
         sw("preview-details", p, s.preview_details, |s, v| s.preview_details = v),
     ));
+    v.push(card(
+        p,
+        L::Info,
+        crate::i18n::tx("Önizleyici işlem içi yedeğine izin ver", "Allow in-process preview handler fallback"),
+        Some(crate::i18n::tx(
+            "Kapatıldığında yalnızca izole prevhost.exe önizleyicileri çalışır; bazı eski önizleyiciler açılmayabilir",
+            "When off, only isolated prevhost.exe preview handlers run; some legacy handlers may not load",
+        )),
+        sw("preview-inproc-fallback", p, s.preview_inproc_fallback, |s, v| s.preview_inproc_fallback = v),
+    ));
     let hidden = s.sidebar_hidden.clone();
     let libs = s.show_libraries;
     let space = s.sidebar_drive_space;

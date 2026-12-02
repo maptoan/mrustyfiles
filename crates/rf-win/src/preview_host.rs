@@ -256,17 +256,17 @@ type MfpCreate = unsafe extern "system" fn(
 /// Media Foundation is loaded on the first Play, not at start-up: linking MFPCreateMediaPlayer
 /// statically made every launch load mfplay.dll and mfplat.dll. Also runs MFStartup once.
 fn mf_create() -> Option<MfpCreate> {
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     use windows::core::s;
     static F: std::sync::OnceLock<Option<MfpCreate>> = std::sync::OnceLock::new();
     *F.get_or_init(|| unsafe {
-        let plat = LoadLibraryW(w!("mfplat.dll")).ok()?;
+        let plat = LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         if let Some(startup) = GetProcAddress(plat, s!("MFStartup")) {
             // SAFETY: MFStartup(ULONG Version, DWORD dwFlags) -> HRESULT
             let startup: unsafe extern "system" fn(u32, u32) -> windows_core::HRESULT = std::mem::transmute(startup);
             let _ = startup(windows::Win32::Media::MediaFoundation::MF_VERSION, windows::Win32::Media::MediaFoundation::MFSTARTUP_FULL);
         }
-        let play = LoadLibraryW(w!("mfplay.dll")).ok()?;
+        let play = LoadLibraryExW(w!("mfplay.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         let f = GetProcAddress(play, s!("MFPCreateMediaPlayer"))?;
         // SAFETY: the documented signature (see MfpCreate)
         Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, MfpCreate>(f))
@@ -692,11 +692,23 @@ fn attach_and_position(hwnd: HWND, owner: isize, rect: RECT) {
 /// loading on our STA thread, where WebView2's child HWND and synchronous Win32 calls deadlocked
 /// against the main UI window (`EventID 1002, HangType: Cross-thread`). Explorer isolates preview
 /// handlers in `prevhost.exe` by activating `CLSCTX_LOCAL_SERVER` first.
+static ALLOW_INPROC_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Controls whether [`create_handler`] falls back to `CLSCTX_INPROC_SERVER` when out-of-process
+/// `CLSCTX_LOCAL_SERVER` activation fails. Enabled by default for Explorer compatibility.
+pub fn set_allow_inproc_fallback(allow: bool) {
+    ALLOW_INPROC_FALLBACK.store(allow, std::sync::atomic::Ordering::Relaxed);
+}
+
 unsafe fn create_handler(clsid: &GUID) -> Option<IPreviewHandler> {
     unsafe {
-        CoCreateInstance(clsid, None, CLSCTX_LOCAL_SERVER)
-            .or_else(|_| CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER))
-            .ok()
+        match CoCreateInstance(clsid, None, CLSCTX_LOCAL_SERVER) {
+            Ok(ph) => Some(ph),
+            Err(_) if ALLOW_INPROC_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) => {
+                CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER).ok()
+            }
+            Err(_) => None,
+        }
     }
 }
 

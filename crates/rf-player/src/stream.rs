@@ -55,9 +55,10 @@ impl HttpReader {
         if resp.status().as_u16() != 206 {
             return Err(io::Error::other(format!("HTTP {}", resp.status().as_u16())));
         }
-        let mut data = Vec::with_capacity((end + 1 - start) as usize);
-        io::Read::read_to_end(&mut resp.into_body().into_reader(), &mut data)?;
-        if data.len() as u64 != end + 1 - start {
+        let expected_len = end + 1 - start;
+        let mut data = Vec::with_capacity(expected_len as usize);
+        io::Read::read_to_end(&mut io::Read::take(resp.into_body().into_reader(), expected_len), &mut data)?;
+        if data.len() as u64 != expected_len {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the stream sent less than asked"));
         }
         let b = Arc::new(data);
@@ -162,5 +163,40 @@ mod tests {
         r.read_at(3 * BLOCK, &mut tail).unwrap();
         assert_eq!(tail, body[(3 * BLOCK) as usize..]);
         assert!(r.read_at(body.len() as u64 - 5, &mut [0u8; 10]).is_err());
+    }
+
+    #[test]
+    fn body_longer_than_requested_range_is_truncated_by_take() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(c.try_clone().unwrap());
+                    let (mut range, mut line) = ((0usize, 0usize), String::new());
+                    loop {
+                        line.clear();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            let (a, z) = v.trim().split_once('-').unwrap();
+                            range = (a.parse().unwrap(), z.parse().unwrap());
+                        }
+                    }
+                    let mut c = c;
+                    if range == (0, 0) {
+                        let _ = c.write_all(b"HTTP/1.1 206 P\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/10\r\nConnection: close\r\n\r\nA");
+                    } else {
+                        // Send 20 bytes even though only 10 (0-9) were requested, without Content-Length so Take must cap it.
+                        let _ = c.write_all(b"HTTP/1.1 206 P\r\nContent-Range: bytes 0-9/10\r\nConnection: close\r\n\r\n0123456789EXTRAEXTRA");
+                    }
+                });
+            }
+        });
+        let r = HttpReader::open(&format!("http://127.0.0.1:{port}/s")).unwrap();
+        let mut buf = vec![0u8; 10];
+        r.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"0123456789");
     }
 }

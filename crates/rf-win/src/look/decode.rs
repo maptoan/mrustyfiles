@@ -112,31 +112,96 @@ fn orient(img: DynamicImage, o: u8) -> DynamicImage {
     }
 }
 
-fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec<(Bgra, u32)>> {
+const MAX_IMAGE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 16384;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = MAX_IMAGE_ALLOC_BYTES / 4;
+const MAX_ANIMATED_FRAMES: usize = 300;
+const MAX_ANIMATED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SVGZ_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+    limits
+}
+
+fn check_image_dimensions(w: u32, h: u32) -> anyhow::Result<()> {
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(anyhow!("image dimensions {w}x{h} exceed limit"));
+    }
+    if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
+        return Err(anyhow!("image pixel count {w}x{h} exceeds limit"));
+    }
+    Ok(())
+}
+
+fn read_bounded(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(anyhow!("image file exceeds {} bytes", max_bytes));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(anyhow!("image file exceeds {} bytes", max_bytes));
+    }
+    Ok(buf)
+}
+
+fn frames_of_within<'a>(frames: image::Frames<'a>, max_side: u32, max_frames: usize, max_bytes: usize) -> anyhow::Result<Vec<(Bgra, u32)>> {
     let mut out = Vec::new();
+    let mut total_bytes = 0usize;
     for f in frames {
+        if out.len() >= max_frames {
+            break;
+        }
         let f = f?;
         let (n, d) = f.delay().numer_denom_ms();
         let ms = if d == 0 { 100 } else { (n / d).max(20) };
-        out.push((to_bgra(shrink(f.into_buffer(), max_side)), ms));
+        let bgra = to_bgra(shrink(f.into_buffer(), max_side));
+        total_bytes = total_bytes.saturating_add(bgra.data.len());
+        if total_bytes > max_bytes {
+            break;
+        }
+        out.push((bgra, ms));
     }
     Ok(out)
+}
+
+fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec<(Bgra, u32)>> {
+    frames_of_within(frames, max_side, MAX_ANIMATED_FRAMES, MAX_ANIMATED_BYTES)
 }
 
 /// Animasyonlu GIF / APNG / WebP: birden çok kare varsa onları döner.
 fn animated(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> Option<Vec<(Bgra, u32)>> {
     use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
+    let limits = image_limits();
     let frames = match format {
-        image::ImageFormat::Gif => frames_of(GifDecoder::new(Cursor::new(bytes)).ok()?.into_frames(), max_side).ok()?,
+        image::ImageFormat::Gif => {
+            let mut d = GifDecoder::new(Cursor::new(bytes)).ok()?;
+            let (w, h) = d.dimensions();
+            check_image_dimensions(w, h).ok()?;
+            d.set_limits(limits).ok()?;
+            frames_of(d.into_frames(), max_side).ok()?
+        }
         image::ImageFormat::Png => {
-            let d = PngDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut d = PngDecoder::new(Cursor::new(bytes)).ok()?;
+            let (w, h) = d.dimensions();
+            check_image_dimensions(w, h).ok()?;
+            d.set_limits(limits).ok()?;
             if !d.is_apng().ok()? {
                 return None;
             }
             frames_of(d.apng().ok()?.into_frames(), max_side).ok()?
         }
         image::ImageFormat::WebP => {
-            let d = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut d = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+            let (w, h) = d.dimensions();
+            check_image_dimensions(w, h).ok()?;
+            d.set_limits(limits).ok()?;
             if !d.has_animation() {
                 return None;
             }
@@ -157,7 +222,8 @@ fn with_image_crate_oriented(
     default_orientation: u8,
     resize: fn(RgbaImage, u32) -> RgbaImage,
 ) -> anyhow::Result<Decoded> {
-    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(image_limits());
     let format = reader.format().ok_or_else(|| anyhow!("unknown format"))?;
     if let Some(frames) = animated(bytes, format, max_side) {
         let (width, height) = (frames[0].0.width, frames[0].0.height);
@@ -170,8 +236,23 @@ fn with_image_crate_oriented(
     Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(resize(img.into_rgba8(), max_side)), 0)], orientation, exif, width, height })
 }
 
-fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
+fn prepare_svg_bytes(bytes: &[u8], is_svgz: bool) -> anyhow::Result<std::borrow::Cow<'_, [u8]>> {
+    if is_svgz || bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut dec = flate2::read::GzDecoder::new(Cursor::new(bytes)).take(MAX_SVGZ_UNCOMPRESSED_BYTES + 1);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out)?;
+        if out.len() as u64 > MAX_SVGZ_UNCOMPRESSED_BYTES {
+            return Err(anyhow!("svgz uncompressed size exceeds {} bytes", MAX_SVGZ_UNCOMPRESSED_BYTES));
+        }
+        Ok(std::borrow::Cow::Owned(out))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    }
+}
+
+fn svg(bytes: &[u8], is_svgz: bool, max_side: u32) -> anyhow::Result<Decoded> {
     use resvg::{tiny_skia, usvg};
+    let bytes = prepare_svg_bytes(bytes, is_svgz)?;
     let mut opt = usvg::Options::default();
     // sistem yazı tipleri yalnız metin içeren SVG'de gerekir; yüklemesi pahalı, bir kez yapılır
     if bytes.windows(5).any(|w| w == b"<text") {
@@ -184,7 +265,7 @@ fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
             })
             .clone();
     }
-    let tree = usvg::Tree::from_data(bytes, &opt)?;
+    let tree = usvg::Tree::from_data(&bytes, &opt)?;
     let size = tree.size();
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));
     // küçük SVG'ler net görünsün diye en az 1024 piksele büyütülür
@@ -221,6 +302,7 @@ fn wic(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
         let frame = dec.GetFrame(0)?;
         let (mut fw, mut fh) = (0u32, 0u32);
         frame.GetSize(&mut fw, &mut fh)?;
+        check_image_dimensions(fw, fh)?;
         let (nw, nh) = fit(fw, fh, max_side);
         let mut src: IWICBitmapSource = frame.cast()?;
         if (nw, nh) != (fw, fh) {
@@ -418,6 +500,7 @@ pub(crate) fn bgra_within(img: RgbaImage, max_side: u32) -> Bgra {
 
 fn psd(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     let p = psd::Psd::from_bytes(bytes).map_err(|e| anyhow!("psd: {e}"))?;
+    check_image_dimensions(p.width(), p.height())?;
     let img = RgbaImage::from_raw(p.width(), p.height(), p.rgba()).context("psd pixels")?;
     let (width, height) = img.dimensions();
     Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(shrink(img, max_side)), 0)], orientation: 1, exif: Vec::new(), width, height })
@@ -431,13 +514,18 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
             return Some(design_size(img.width(), img.height(), u32::MAX));
         }
     }
+    if std::fs::metadata(path).ok()?.len() > MAX_IMAGE_FILE_BYTES {
+        return None;
+    }
     if ext == "svg" || ext == "svgz" {
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = read_bounded(path, MAX_IMAGE_FILE_BYTES).ok()?;
+        let bytes = prepare_svg_bytes(&bytes, ext == "svgz").ok()?;
         let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default()).ok()?;
         return Some((tree.size().width().round() as u32, tree.size().height().round() as u32));
     }
     if !is_raw(&ext) {
-        if let Ok(r) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
+        if let Ok(mut r) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
+            r.limits(image_limits());
             if let Ok(mut d) = r.into_decoder() {
                 let (w, h) = d.dimensions();
                 let o = d.exif_metadata().ok().flatten().map_or(1, |raw| exif_fields(&raw, 1).0);
@@ -531,9 +619,9 @@ fn decode_full_with_orientation(
             return Ok(decoded);
         }
     }
-    let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+    let bytes = read_bounded(path, MAX_IMAGE_FILE_BYTES).with_context(|| path.display().to_string())?;
     if ext == "svg" || ext == "svgz" {
-        return svg(&bytes, max_side);
+        return svg(&bytes, ext == "svgz", max_side);
     }
     if !raw {
         if let Ok(d) = with_image_crate(&bytes, max_side) {
@@ -718,5 +806,86 @@ mod tests {
         let f = &d.frames[0].0;
         let i = ((2 * f.width + 60) * 4) as usize;
         assert_eq!(&f.data[i..i + 4], &[30, 30, 200, 255]);
+    }
+
+    #[test]
+    fn rejects_image_files_over_128_mib() {
+        let path = std::env::temp_dir().join(format!("rf-too-big-{}.png", std::process::id()));
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(MAX_IMAGE_FILE_BYTES + 1).unwrap();
+        drop(f);
+        assert!(read_bounded(&path, MAX_IMAGE_FILE_BYTES).is_err());
+        assert!(dimensions(&path).is_none());
+        assert!(decode_picture(&path, 1024).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn animated_and_image_crate_reject_oversized_dimensions() {
+        // Minimal GIF89a header claiming 20000x1 (exceeds MAX_IMAGE_DIM = 16384).
+        let mut gif = Vec::from(&b"GIF89a"[..]);
+        gif.extend_from_slice(&20000u16.to_le_bytes());
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
+        assert!(animated(&gif, image::ImageFormat::Gif, 1024).is_none());
+        assert!(with_image_crate(&gif, 1024).is_err());
+    }
+
+    #[test]
+    fn frames_of_caps_frame_count_and_total_bytes() {
+        use image::{Delay, Frame};
+        let mut gif = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
+            for _ in 0..305 {
+                let img = RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+                enc.encode_frame(Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(20, 1))).unwrap();
+            }
+        }
+        let d = image::codecs::gif::GifDecoder::new(Cursor::new(&gif)).unwrap();
+        let frames = frames_of(d.into_frames(), 1024).unwrap();
+        assert_eq!(frames.len(), MAX_ANIMATED_FRAMES);
+
+        // Byte cap: 4x4 BGRA = 64 bytes per frame, cap at 150 bytes -> stops at 2 frames.
+        let d2 = image::codecs::gif::GifDecoder::new(Cursor::new(&gif)).unwrap();
+        let capped = frames_of_within(d2.into_frames(), 1024, MAX_ANIMATED_FRAMES, 150).unwrap();
+        assert_eq!(capped.len(), 2);
+    }
+
+    #[test]
+    fn wic_and_psd_dimension_limits_reject_oversized() {
+        assert!(check_image_dimensions(MAX_IMAGE_DIM + 1, 1).is_err());
+        assert!(check_image_dimensions(1, MAX_IMAGE_DIM + 1).is_err());
+        // 16384 * 16384 = 268M pixels > MAX_IMAGE_PIXELS (128M pixels / 512 MiB RGBA).
+        assert!(check_image_dimensions(16384, 16384).is_err());
+        assert!(check_image_dimensions(4096, 4096).is_ok());
+
+        // Minimal PSD header (8BPS v1, 4 channels, height=1, width=20000, depth=8, mode=RGB).
+        let mut raw_psd = Vec::new();
+        raw_psd.extend_from_slice(b"8BPS");
+        raw_psd.extend_from_slice(&1u16.to_be_bytes());
+        raw_psd.extend_from_slice(&[0u8; 6]);
+        raw_psd.extend_from_slice(&4u16.to_be_bytes());
+        raw_psd.extend_from_slice(&1u32.to_be_bytes());
+        raw_psd.extend_from_slice(&20000u32.to_be_bytes());
+        raw_psd.extend_from_slice(&8u16.to_be_bytes());
+        raw_psd.extend_from_slice(&3u16.to_be_bytes());
+        raw_psd.extend_from_slice(&[0u8; 16]);
+        assert!(psd(&raw_psd, 1024).is_err());
+    }
+
+    #[test]
+    fn svgz_over_32_mib_uncompressed_is_rejected() {
+        use std::io::Write;
+        let mut gz = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..33 {
+                enc.write_all(&chunk).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        assert!(svg(&gz, true, 1024).is_err());
     }
 }
