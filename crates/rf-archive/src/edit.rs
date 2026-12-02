@@ -300,6 +300,58 @@ fn check(ctx: &mut CompressCtx) -> Result<()> {
     Ok(())
 }
 
+/// In-process lock preventing concurrent `rewrite` calls on the same archive path.
+/// Note: cross-process concurrent edits are not guarded here and are mitigated at the
+/// application layer by `single_instance`.
+static ACTIVE_EDITS: std::sync::OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = std::sync::OnceLock::new();
+
+fn canonical_edit_key(archive: &Path) -> PathBuf {
+    if let Ok(p) = fs::canonicalize(archive) {
+        return p;
+    }
+    let abs = if archive.is_absolute() {
+        archive.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(archive)).unwrap_or_else(|_| archive.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+struct EditGuard {
+    key: PathBuf,
+}
+
+impl EditGuard {
+    fn acquire(archive: &Path) -> Result<Self> {
+        let key = canonical_edit_key(archive);
+        let lock = ACTIVE_EDITS.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+        let mut set = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(key.clone()) {
+            bail!("Bu arşiv şu anda başka bir işlem tarafından düzenleniyor");
+        }
+        Ok(Self { key })
+    }
+}
+
+impl Drop for EditGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = ACTIVE_EDITS.get() {
+            let mut set = lock.lock().unwrap_or_else(|e| e.into_inner());
+            set.remove(&self.key);
+        }
+    }
+}
+
 /// Rewrites `archive` without the entries `removed` selects and with `items` appended.
 fn rewrite(
     archive: &Path,
@@ -310,6 +362,7 @@ fn rewrite(
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Info> {
+    let _guard = EditGuard::acquire(archive)?;
     let kind = kind_of(archive).context("Desteklenmeyen arşiv türü")?;
     let part = part_path(archive);
     let _ = fs::remove_file(&part); // stale leftover of a crashed edit
@@ -810,6 +863,49 @@ mod tests {
         delete(&arch, &["proje/a.txt".into()], &opts(None), &mut |_| {}, &|| false).unwrap();
         let n = names(&arch, &opts(None));
         assert!(!n.contains(&"proje/a.txt".to_string()), "{n:?}");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn concurrent_edits_on_same_archive_are_rejected_then_sequential_succeeds() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::AtomicBool;
+
+        let (out, arch) = build(Some(Format::Zip), "lock.zip", None);
+        let entered = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let signaled = Arc::new(AtomicBool::new(false));
+
+        let arch_t = arch.clone();
+        let entered_t = entered.clone();
+        let proceed_t = proceed.clone();
+        let signaled_t = signaled.clone();
+        let handle = std::thread::spawn(move || {
+            rename(
+                &arch_t,
+                "proje/a.txt",
+                "b.txt",
+                &opts(None),
+                &mut |_| {},
+                &|| {
+                    if !signaled_t.swap(true, Ordering::SeqCst) {
+                        entered_t.wait();
+                        proceed_t.wait();
+                    }
+                    false
+                },
+            )
+        });
+
+        entered.wait();
+        let e = rename(&arch, "proje/a.txt", "c.txt", &opts(None), &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{e:#}").contains("düzenleniyor"), "{e:#}");
+        proceed.wait();
+
+        handle.join().unwrap().unwrap();
+        // Sequential edit after the guard drops must succeed.
+        rename(&arch, "proje/b.txt", "d.txt", &opts(None), &mut |_| {}, &|| false).unwrap();
+        assert!(names(&arch, &opts(None)).contains(&"proje/d.txt".to_string()));
         let _ = fs::remove_dir_all(&out);
     }
 }
