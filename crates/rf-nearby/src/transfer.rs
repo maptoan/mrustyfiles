@@ -1037,6 +1037,10 @@ async fn pair(
                         return Ok(());
                     }
                 }
+            } else if inner.has_pairing(peer_id) {
+                log::info!("nearby: pairing with {peer_id} started both ways at once; the other one goes on");
+                conn.close(3u32.into(), b"pairing crossed");
+                return Ok(());
             } else {
                 conn.close(4u32.into(), b"pairing busy");
                 return Ok(());
@@ -1052,8 +1056,14 @@ async fn pair(
     inner.listener.pairing_code(peer_id.to_string(), code);
     let decision = tokio::select! {
         res = tokio::time::timeout(DECISION, rx) => res,
-        _ = conn.closed() => {
+        err = conn.closed() => {
             inner.end_pairing(peer_id, ticket);
+            if let quinn::ConnectionError::ApplicationClosed(e) = err {
+                if e.error_code == 3u32.into() {
+                    log::info!("nearby: pairing with {peer_id} gave way to another one");
+                    return Ok(());
+                }
+            }
             return Err(anyhow!("the other device ended the pairing"));
         }
     };
