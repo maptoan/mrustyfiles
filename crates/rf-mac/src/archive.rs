@@ -58,7 +58,7 @@ impl Archive {
     #[uniffi::constructor]
     pub fn open(path: String, password: Option<String>) -> Result<Arc<Self>, ArchiveError> {
         let p = PathBuf::from(&path);
-        let opts = rf_archive::Options { password: password.clone(), only: Vec::new() };
+        let opts = rf_archive::Options { password: password.clone(), only: Vec::new(), ..Default::default() };
         let entries = rf_archive::list_with(&p, &opts).map_err(ArchiveError::from_anyhow)?;
         let mut tree: BTreeMap<String, BTreeMap<String, Entry>> = BTreeMap::new();
         tree.entry(String::new()).or_default();
@@ -115,7 +115,7 @@ impl Archive {
     /// keeping their paths inside the archive. Returns how many files were written.
     pub fn extract(&self, inner_paths: Vec<String>, dest: String) -> Result<u64, ArchiveError> {
         let only = inner_paths.iter().map(|p| norm(p)).collect();
-        let opts = rf_archive::Options { password: self.password.clone(), only };
+        let opts = rf_archive::Options { password: self.password.clone(), only, ..Default::default() };
         let stats = rf_archive::extract_with(&self.path, Path::new(&dest), &opts, &mut |_| {}, &|| false)
             .map_err(ArchiveError::from_anyhow)?;
         Ok(stats.files)
@@ -163,7 +163,7 @@ impl Archive {
 
 impl Archive {
     fn options(&self) -> rf_archive::Options {
-        rf_archive::Options { password: self.password.clone(), only: Vec::new() }
+        rf_archive::Options { password: self.password.clone(), only: Vec::new(), ..Default::default() }
     }
 }
 
