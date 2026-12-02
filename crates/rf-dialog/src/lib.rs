@@ -348,7 +348,7 @@ mod com {
                 filters: st.filters.clone(),
                 filter_index: st.type_index.max(1),
                 default_ext: st.default_ext.trim_start_matches('.').to_string(),
-                overwrite_prompt: self.save && st.options.0 & FOS_OVERWRITEPROMPT.0 != 0,
+                overwrite_prompt: self.save && st.options.0 & FOS_OVERWRITEPROMPT.0 != 0 && st.sinks.is_empty(),
                 owner: owner.0 as isize,
                 app: exe_name(),
                 folder_label: String::new(),
@@ -401,6 +401,19 @@ mod com {
             }
             crate::proto::folder_label_from(&for_folder, &for_file)
         }
+    }
+
+    /// Default overwrite confirmation shown by the DLL when a host sink returns `FDEOR_DEFAULT` (or fails) in `OnOverwrite`.
+    fn confirm_overwrite(owner: HWND, path: &str) -> bool {
+        #[cfg(test)]
+        if let Some(yes) = tests::CANNED_OVERWRITE.with(|c| c.take()) {
+            return yes;
+        }
+        use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MessageBoxW};
+        let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
+        let text: Vec<u16> = format!("{name} already exists. Replace it?").encode_utf16().chain(std::iter::once(0)).collect();
+        let hwnd = (!owner.is_invalid()).then_some(owner);
+        unsafe { MessageBoxW(hwnd, PCWSTR(text.as_ptr()), w!("Confirm Save As"), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES }
     }
 
     impl IModalWindow_Impl for Dialog_Impl {
@@ -504,6 +517,51 @@ mod com {
                 return Err(ERROR_CANCELLED.to_hresult().into());
             }
             crate::log(&format!("show: {:?} picked {} item(s), {} event sink(s)", req.mode, resp.paths.len(), self.st.borrow().sinks.len()));
+            let me: IFileDialog = self.to_interface::<IFileOpenDialog>().cast()?;
+            let sinks: Vec<IFileDialogEvents> = self.st.borrow().sinks.iter().map(|(_, s)| s.clone()).collect();
+            // When the host attached event sinks, the picker skipped its overwrite prompt so the host decides via OnOverwrite.
+            let ask_overwrite = self.save && (self.st.borrow().options.0 & FOS_OVERWRITEPROMPT.0 != 0);
+            if ask_overwrite && !sinks.is_empty() && std::fs::symlink_metadata(&resp.paths[0]).is_ok() {
+                let wide: Vec<u16> = resp.paths[0].encode_utf16().chain(std::iter::once(0)).collect();
+                let item = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None) }.ok();
+                match item {
+                    None => {
+                        if !confirm_overwrite(owner, &resp.paths[0]) {
+                            crate::log("show: overwrite refused by user after item creation failure");
+                            self.st.borrow_mut().result = None;
+                            return Err(ERROR_CANCELLED.to_hresult().into());
+                        }
+                    }
+                    Some(item) => {
+                        for s in &sinks {
+                            let mut r = FDE_OVERWRITE_RESPONSE::default();
+                            let hr = unsafe {
+                                (Interface::vtable(s).OnOverwrite)(
+                                    Interface::as_raw(s),
+                                    Interface::as_raw(&me),
+                                    Interface::as_raw(&item),
+                                    &mut r,
+                                )
+                            };
+                            if hr.is_ok() && r == FDEOR_ACCEPT {
+                                continue;
+                            }
+                            if hr.is_ok() && r == FDEOR_REFUSE {
+                                crate::log("show: the app refused overwrite in OnOverwrite (FDEOR_REFUSE)");
+                                self.st.borrow_mut().result = None;
+                                return Err(ERROR_CANCELLED.to_hresult().into());
+                            }
+                            // FDEOR_DEFAULT or an error HRESULT: ask the user at most once and apply that decision for all remaining sinks.
+                            if !confirm_overwrite(owner, &resp.paths[0]) {
+                                crate::log("show: overwrite refused by user in default prompt");
+                                self.st.borrow_mut().result = None;
+                                return Err(ERROR_CANCELLED.to_hresult().into());
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
             {
                 let mut st = self.st.borrow_mut();
                 st.type_index = resp.filter_index.max(1);
@@ -513,8 +571,6 @@ mod com {
             // The app may still refuse the choice: only S_FALSE from OnFileOk does that (it ends
             // our dialog as cancelled). Anything else accepts, as in Windows' dialog: Chrome's
             // sinks answer E_NOTIMPL, which windows-rs would report as an error.
-            let me: IFileDialog = self.to_interface::<IFileOpenDialog>().cast()?;
-            let sinks: Vec<IFileDialogEvents> = self.st.borrow().sinks.iter().map(|(_, s)| s.clone()).collect();
             for s in sinks {
                 let ok = || unsafe { (Interface::vtable(&s).OnFileOk)(Interface::as_raw(&s), Interface::as_raw(&me)) };
                 let mut hr = ok();
@@ -1254,6 +1310,8 @@ mod com {
         thread_local! {
             /// What "rustyfiles" answers the next Show with.
             pub static CANNED: RefCell<Option<crate::proto::Response>> = const { RefCell::new(None) };
+            /// What the default overwrite prompt answers in tests (true = Yes, false = No).
+            pub static CANNED_OVERWRITE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
             /// Controlled panic injection for SetTitle in tests.
             pub static PANIC_SET_TITLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
             /// Count of poisoned Show delegations to `real`.

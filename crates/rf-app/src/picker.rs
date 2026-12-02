@@ -689,6 +689,8 @@ pub(crate) fn accept(ws: &mut Workspace, window: &mut Window, cx: &mut Context<W
                     target.set_extension(ext);
                 }
             }
+            // When the host has an event sink, the DLL asks the host via OnOverwrite so the picker does not ask (overwrite_prompt is false).
+            // If the target is a reparse point with a sink, the host receives the IShellItem and decides, matching the real dialog.
             if std::fs::symlink_metadata(&target).is_ok() && s.req.overwrite_prompt {
                 let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let ws_handle = cx.entity().downgrade();
