@@ -20,10 +20,23 @@ jobs:
   sign:
     runs-on: windows-latest
     env:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
       SIGNPATH_ORGANIZATION_ID: 20e56ca1-e084-442d-95a5-748dbdfdc22c
       SIGNPATH_PROJECT: rustyfiles
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: SignPath preflight
+        if: github.repository == 'gelenmedya/rustyfiles' || vars.SIGNPATH_POLICY != ''
+        shell: pwsh
+        run: |
+          if (-not $env:SIGNPATH_API_TOKEN) {
+            Write-Error "SIGNPATH_API_TOKEN is required for upstream or policy-configured signing"
+            exit 1
+          }
+      - name: Unsigned release warning
+        if: env.SIGNPATH_API_TOKEN == ''
+        shell: pwsh
+        run: echo "UNSIGNED RELEASE: SIGNPATH_API_TOKEN not set; signing skipped on fork"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: "1.100.1"
@@ -59,6 +72,7 @@ jobs:
           name: unsigned-binaries
           path: unsigned-binaries
       - name: Sign binaries
+        if: env.SIGNPATH_API_TOKEN != ''
         # v3.2, pinned to its commit
         uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b
         with:
@@ -74,14 +88,18 @@ jobs:
           wait-for-completion-timeout-in-seconds: 21600
           output-artifact-directory: signed-binaries
       - name: Check the signatures
+        if: env.SIGNPATH_API_TOKEN != ''
         shell: pwsh
         run: |
           foreach ($f in Get-ChildItem signed-binaries -Recurse -Include *.exe, *.dll) {
             $s = Get-AuthenticodeSignature $f.FullName
             "{0}: {1} ({2})" -f $f.FullName, $s.Status, $s.SignerCertificate.Subject
-            if (-not $s.SignerCertificate) { throw "$($f.FullName) is not signed" }
+            # Status == 'Valid' is only enforced once sign-test confirms the production chain; test-signing certs are untrusted on the runner
+            if (-not $s.SignerCertificate -or [string]::IsNullOrWhiteSpace($s.SignerCertificate.Subject)) { throw "Missing SignerCertificate.Subject" }
+            if (-not $s.TimeStamperCertificate) { throw "Missing TimeStamperCertificate" }
           }
       - name: Keep the signed files
+        if: env.SIGNPATH_API_TOKEN != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: signed-binaries
