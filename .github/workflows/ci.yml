@@ -6,6 +6,10 @@ name: CI
 on:
   pull_request:
   workflow_dispatch:
+  push:
+    branches:
+      - poc-build
+      - 'fix/**'
 
 permissions:
   contents: read
@@ -21,6 +25,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Test
         run: cargo test --workspace --locked
+      - name: Test (velopack)
+        run: cargo test --manifest-path vendor/velopack/Cargo.toml --lib --locked
       - name: Release build
         run: cargo build --release --locked -p rf-app -p rf-shellguard
       - name: Release DLL build
@@ -51,5 +57,48 @@ jobs:
             target/aarch64-pc-windows-msvc/release/directlook.exe
             target/aarch64-pc-windows-msvc/release/rustyfiles-shellguard.exe
             target/aarch64-pc-windows-msvc/release-dll/rustyfiles_dialog.dll
+            LICENSE
+          if-no-files-found: error
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Test (platform-independent crates)
+        run: cargo test -p rf-core -p rf-archive -p rf-nearby -p rustdecoder --locked
+      - name: Test (velopack)
+        run: cargo test --manifest-path vendor/velopack/Cargo.toml --lib --locked
+      - name: i18n source check
+        run: python3 scripts/i18n_source.py
+      - name: i18n source diff check
+        run: git diff --exit-code -- crates/rf-app/locales/_source.json
+      - name: i18n locale check
+        run: python3 scripts/i18n_check.py vi en-GB
+
+  build-x64:
+    if: github.ref == 'refs/heads/poc-build' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Release build (x64)
+        run: cargo build --release --locked -p rf-app -p rf-shellguard
+      - name: Release DLL build (x64)
+        run: cargo build --profile release-dll --locked -p rf-dialog
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rustyfiles-poc-x64
+          path: |
+            target/release/rustyfiles.exe
+            target/release/directlook.exe
+            target/release/rustyfiles-shellguard.exe
+            target/release-dll/rustyfiles_dialog.dll
             LICENSE
           if-no-files-found: error
