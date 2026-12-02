@@ -175,7 +175,17 @@ impl Recycler for ShellRecycler {
     }
 
     fn bin_takes(&self, path: &Path) -> bool {
-        bin_accepts(bin_settings(path), std::fs::metadata(verbatim(path)).map_or(0, |m| m.len()))
+        let size = std::fs::metadata(verbatim(path)).map_or(0, |m| m.len());
+        let str_p = path.to_string_lossy();
+        let stripped = str_p.strip_prefix(r"\\?\").unwrap_or(&str_p);
+        let b = stripped.as_bytes();
+        let used = if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b":"[0] && b[2] == b"\\"[0] {
+            let root = format!("{}:\\", b[0] as char);
+            crate::fastrecycle::bin_size(&root).unwrap_or(0)
+        } else {
+            0
+        };
+        bin_accepts_with_used(bin_settings(path), used, size)
     }
 
     fn recycle(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
@@ -221,6 +231,11 @@ pub fn bin_accepts(s: BinSettings, size: u64) -> bool {
         (None, 0) => true,
         (None, drive) => size <= drive / 10,
     }
+}
+
+/// Same as [`bin_accepts`], accounting for bytes already stored in the drive Recycle Bin.
+pub fn bin_accepts_with_used(s: BinSettings, used: u64, size: u64) -> bool {
+    bin_accepts(s, used.saturating_add(size))
 }
 
 /// Reads the Recycle Bin settings of the drive `path` is on (read only: nothing is written).
@@ -431,35 +446,20 @@ fn bad_ancestor(src: &Path, root_norm: &str) -> Option<Why> {
     None
 }
 
-/// Creates `dir` and its missing parents; the ones that were missing go into `created`.
+/// Creates `dir` and its missing parents without traversing reparse points;
+/// the ones that were missing go into `created`.
 fn ensure_dir(dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    let mut missing = Vec::new();
-    let mut cur = dir;
-    loop {
-        match std::fs::symlink_metadata(verbatim(cur)) {
-            Ok(m) => {
-                // a file where a folder is needed
-                if !m.is_dir() && missing.is_empty() {
-                    return Err(std::io::Error::other(tx("Hedef bir klasör değil, aynı adlı bir dosya var")));
-                }
-                break;
-            }
-            // (any other error, access denied say, is not "missing": making the folder would only fail worse)
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            Err(_) => {
-                missing.push(cur.to_path_buf());
-                match cur.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => cur = p,
-                    _ => break,
-                }
-            }
-        }
+    let made = crate::fileops_guard::ensure_dir_no_reparse(dir)?;
+    created.extend(made);
+    Ok(())
+}
+
+fn refuse_dest(src: &Path, dest: &Path) -> Result<(), String> {
+    crate::fileops_guard::check_no_reparse_ancestors(dest)
+        .map_err(|e| format!("{}: {e}", tx("Hedef klasör oluşturulamadı")))?;
+    if crate::fileops_guard::is_same_or_inside(src, dest) {
+        return Err(tx("Hedef kaynağın içinde olamaz").to_string());
     }
-    if missing.is_empty() {
-        return Ok(());
-    }
-    std::fs::create_dir_all(verbatim(dir))?;
-    created.extend(missing.into_iter().rev());
     Ok(())
 }
 
@@ -550,6 +550,7 @@ fn do_move(src: &Path, dest: &Path, created: &mut Vec<PathBuf>) -> Result<PathBu
 }
 
 fn move_into(src: &Path, dest: &Path, created: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
+    refuse_dest(src, dest)?;
     if let Some(dir) = dest.parent() {
         ensure_dir(dir, created).map_err(|e| format!("{}: {e}", tx("Hedef klasör oluşturulamadı")))?;
     }
@@ -1407,5 +1408,32 @@ mod tests {
         let rep = go(&p.steps, &RunOptions::manual(now()), &FakeBin::new(&d));
         assert_eq!(rep.record.moves.len(), 2);
         assert_eq!(names(&d.0), ["c.bin", "hedef"]);
+    }
+
+    #[test]
+    fn bin_accepts_accounts_for_existing_bin_usage() {
+        let on = BinSettings { disabled: false, max_bytes: Some(1000), drive_bytes: 100_000 };
+        assert!(bin_accepts_with_used(on, 600, 400));
+        assert!(!bin_accepts_with_used(on, 600, 401), "existing usage + file exceeds max");
+    }
+
+    #[test]
+    fn junction_at_dest_is_refused() {
+        let d = Dir::new("junc-dest");
+        d.write("src.txt", "data");
+        let outside = d.p("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let junc = d.p("junc");
+        let st = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        let mut created = Vec::new();
+        assert!(move_into(&d.p("src.txt"), &junc.join("src.txt"), &mut created).is_err());
+        assert!(d.p("src.txt").exists());
+        assert!(!outside.join("src.txt").exists());
     }
 }

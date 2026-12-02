@@ -31,7 +31,11 @@ fn dir_attr(m: &std::fs::Metadata) -> bool {
 fn remove_file(p: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(p) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let mut perm = std::fs::symlink_metadata(p)?.permissions();
+            let m = std::fs::symlink_metadata(p)?;
+            if is_reparse(&m) {
+                return Err(e);
+            }
+            let mut perm = m.permissions();
             if !perm.readonly() {
                 return Err(e);
             }
@@ -47,8 +51,12 @@ fn remove_file(p: &Path) -> std::io::Result<()> {
 /// A folder entry: links / junctions to folders are removed with `remove_dir` (the link only).
 fn remove_link_or_dir(p: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(p).or_else(|e| {
-        // a read-only folder can't be removed either
-        let mut perm = std::fs::symlink_metadata(p)?.permissions();
+        // a read-only folder can't be removed either (never chmod through a reparse point)
+        let m = std::fs::symlink_metadata(p)?;
+        if is_reparse(&m) {
+            return Err(e);
+        }
+        let mut perm = m.permissions();
         if !perm.readonly() {
             return Err(e);
         }
@@ -128,6 +136,9 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut to_shell = Vec::new();
     for p in paths {
+        if crate::fileops_guard::has_reparse_ancestor(p) {
+            anyhow::bail!("Reparse point ancestor refused: {}", p.display());
+        }
         let m = match std::fs::symlink_metadata(p) {
             Ok(m) => m,
             // with no shell to hand it to, an item that is already gone is simply done
@@ -266,6 +277,27 @@ mod tests {
         assert!(delete_permanent(&[victim.clone(), lone.clone()], tracker(), 8).unwrap());
         assert!(!victim.exists() && !lone.exists());
         assert_eq!(std::fs::read(keep.join("önemli.txt")).unwrap(), b"dokunma");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn junction_ancestor_is_refused() {
+        let base = std::env::temp_dir().join(format!("rf-fastdel-junc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let keep = base.join("keep");
+        std::fs::create_dir_all(&keep).unwrap();
+        let target_file = keep.join("secret.txt");
+        std::fs::write(&target_file, b"untouched").unwrap();
+        let junc = base.join("junc");
+        let st = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&keep)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        assert!(delete_permanent(&[junc.join("secret.txt")], tracker(), 2).is_err());
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"untouched");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

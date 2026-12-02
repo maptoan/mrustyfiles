@@ -97,7 +97,7 @@ fn is_ntfs(root: &str) -> bool {
 }
 
 /// Bytes already in the bin of the drive `root`.
-fn bin_size(root: &str) -> Option<u64> {
+pub(crate) fn bin_size(root: &str) -> Option<u64> {
     use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
     let w = wide(root);
     let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
@@ -201,7 +201,9 @@ fn recycle_one(p: &Path, original: &str, size: u64, deleted: u64, bin: &Path, se
         }
         // (create_new: never over another item's record)
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&i).ok()?;
-        if std::io::Write::write_all(&mut f, &info_bytes(size, deleted, original)).is_err() {
+        if std::io::Write::write_all(&mut f, &info_bytes(size, deleted, original)).is_err()
+            || f.sync_all().is_err()
+        {
             drop(f);
             let _ = std::fs::remove_file(&i);
             return None;

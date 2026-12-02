@@ -498,6 +498,12 @@ fn hold_source(src: &Path) -> Option<std::fs::File> {
 
 /// `restart`: carry on a restartable copy into an existing partial `dst`.
 fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> windows::core::Result<()> {
+    if crate::fileops_guard::check_no_reparse_ancestors(src).is_err()
+        || crate::fileops_guard::check_no_reparse_ancestors(dst).is_err()
+        || crate::fileops_guard::is_same_or_inside(src, dst)
+    {
+        return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED));
+    }
     // (let go when this returns: a move deletes the source after it)
     let _held = hold_source(src);
     let (s, d) = (long_path(src), long_path(dst));
@@ -675,10 +681,8 @@ fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Track
 /// rest.
 fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Vec<usize>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
     for d in &p.dirs {
-        if let Err(e) = std::fs::create_dir(d) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                log::warn!("fastcopy: mkdir {}: {e}", d.display());
-            }
+        if let Err(e) = crate::fileops_guard::ensure_dir_no_reparse(d) {
+            log::warn!("fastcopy: mkdir {}: {e}", d.display());
         }
     }
     let jobs = std::mem::take(&mut p.jobs);
@@ -1816,5 +1820,37 @@ mod tests {
         assert!(absorb_no_shell(Ok(true), 3, &mut left).unwrap());
         assert!(!absorb_no_shell(Err(crate::engine_guard::NoShellEngine { op: crate::engine_guard::Op::Copy }.into()), 3, &mut left).unwrap());
         assert_eq!(left, 3);
+    }
+
+    #[test]
+    fn junction_at_dest_and_self_copy_are_refused() {
+        let base = base("fastcopy-junc");
+        let outside = base.join("outside");
+        let src = base.join("src.txt");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(&src, b"hello").unwrap();
+        let junc = base.join("junc");
+        let st = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        let t = Arc::new(tracker());
+        let run = Run {
+            tracker: &t,
+            tag: "t".into(),
+            restartable: false,
+            total: 5,
+            done: AtomicU64::new(0),
+            cancel: AtomicI32::new(0),
+            clock: Mutex::new((Instant::now(), 0)),
+            last_report: Mutex::new(Instant::now()),
+        };
+        assert!(copy_file(&src, &junc.join("out.txt"), 5, &run, false).is_err());
+        assert!(!outside.join("out.txt").exists());
+        assert!(copy_file(&src, &src, 5, &run, false).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
