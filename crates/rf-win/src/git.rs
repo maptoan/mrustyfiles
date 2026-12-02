@@ -377,6 +377,9 @@ const REFUSE: &str = "--rustyfiles-refuses-this-repository";
 /// The names of the filters the repository's own config (local + worktree when enabled, and what it includes) defines,
 /// as Git reads them; `None` when one cannot be switched off by `-c` or the config cannot be read.
 fn repo_filters(root: &Path) -> Option<Vec<String>> {
+    if repo_root(root).is_none() && std::fs::symlink_metadata(root.join(".git")).is_err() {
+        return Some(Vec::new());
+    }
     check_unc_includes(root).ok()?;
     let wt_enabled = worktree_config_enabled(root)?;
     let mut all_names: Vec<String> = Vec::new();
@@ -2192,6 +2195,8 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         std::fs::write(repo.join("feat.txt"), "hello").unwrap();
         assert!(git(repo, &["add", "feat.txt"]));
         assert!(git(repo, &["commit", "-q", "-m", "feat"]));
+        let insp = inspect_repo_programs(repo).unwrap();
+        trust_repo(&insp.canonical_root, &insp.inspect_hash);
         push(repo, &mut |_| {}).unwrap();
         checkout(repo, "main", CheckoutMode::Normal).unwrap();
         assert_eq!(status(repo).unwrap().branch, "main");
@@ -2211,7 +2216,7 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         assert!(git(&dir, &["config", "extensions.worktreeConfig", "true"]));
 
         let evil_marker = dir.join("evil-ran");
-        let evil_cmd = format!("cmd /c echo x> \"{}\" & more", evil_marker.display()).replace(char::from(92), "/");
+        let evil_cmd = format!("echo x > \"{}\" && cat", evil_marker.display()).replace(char::from(92), "/");
         assert!(git(&dir, &["config", "--worktree", "filter.evil.clean", &evil_cmd]));
         std::fs::write(dir.join(".gitattributes"), "* filter=evil").unwrap();
         std::fs::write(dir.join("a.txt"), "1").unwrap();
@@ -2221,7 +2226,7 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         // Switch to simulated LFS filter and test trust lifecycle
         let _ = git(&dir, &["config", "--worktree", "--unset", "filter.evil.clean"]);
         let lfs_marker = dir.join("lfs-ran");
-        let lfs_cmd = format!("cmd /c echo x> \"{}\" & more", lfs_marker.display()).replace(char::from(92), "/");
+        let lfs_cmd = format!("echo x > \"{}\" && cat", lfs_marker.display()).replace(char::from(92), "/");
         assert!(git(&dir, &["config", "filter.lfs.clean", &lfs_cmd]));
         std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs").unwrap();
         std::fs::write(dir.join("data.bin"), "abc").unwrap();
