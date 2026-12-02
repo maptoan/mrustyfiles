@@ -201,6 +201,7 @@ fn connect_dialog(view: View, root: PathBuf, current: Option<String>, window: &m
             }
             let (root, view) = (root.clone(), view.clone());
             let title = format!("{} {}", t!("Uzak depoya bağlanıyor:"), repo_name(&root));
+            let root_for_trust = root.clone();
             let run_connect = move |cx: &mut App| {
                 crate::status_center::start_with(
                     cx,
@@ -216,7 +217,7 @@ fn connect_dialog(view: View, root: PathBuf, current: Option<String>, window: &m
                 );
             };
             if push {
-                ensure_trusted_then(root.clone(), window, cx, move |_, cx| run_connect(cx));
+                ensure_trusted_then(root_for_trust, window, cx, move |_, cx| run_connect(cx));
             } else {
                 run_connect(cx);
             }
