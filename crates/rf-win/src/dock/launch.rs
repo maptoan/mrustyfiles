@@ -366,6 +366,6 @@ mod open_files_tests {
         assert!(guard_open_files(Path::new(r"cmd.exe"), "", &bad).is_err());
         assert!(guard_open_files(Path::new(r"C:\Windows\System32\cmd.exe"), "", &bad).is_err());
         assert!(guard_open_files(Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile", &[PathBuf::from(r"C:\tmp\$(calc).txt")]).is_err());
-        assert!(guard_open_files(Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile -File C:\s.ps1", &[PathBuf::from(r"C:\tmp\$(calc).txt")]).is_ok());
+        assert!(guard_open_files(Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"), r"-NoProfile -File C:\s.ps1", &[PathBuf::from(r"C:\tmp\$(calc).txt")]).is_ok());
     }
 }
