@@ -44,7 +44,7 @@ jobs:
       - name: Release build (x64)
         run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard
       - uses: actions/upload-artifact@v4
-      with:
+        with:
           name: rustyfiles-poc-x64
           path: |
             target/release/rustyfiles.exe
