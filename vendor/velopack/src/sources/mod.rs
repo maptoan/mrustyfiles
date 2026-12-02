@@ -148,10 +148,11 @@ fn download_git_release_entry(
     asset_url: &str,
     options: &download::HttpOptions,
     local_file: &Path,
+    max_bytes: Option<u64>,
     progress_sender: Option<Sender<i16>>,
 ) -> Result<(), Error> {
     info!("About to download from URL '{}' to file '{:?}'", asset_url, local_file);
-    download::download_url_to_file(asset_url, local_file, Some(options), move |p| {
+    download::download_url_to_file_capped(asset_url, local_file, Some(options), max_bytes, move |p| {
         if let Some(progress_sender) = &progress_sender {
             let _ = progress_sender.send(p);
         }

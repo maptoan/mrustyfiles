@@ -59,6 +59,13 @@ pub fn applies_update_at_start(first_arg: Option<&str>) -> bool {
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
     register_package_verifier();
+    if signing_channel_enabled() {
+        if let Some(um) = manager() {
+            if let Some(pending) = um.get_update_pending_restart() {
+                let _ = verify_pending_package(&pending);
+            }
+        }
+    }
     let first = std::env::args().nth(1);
     VelopackApp::build()
         .set_auto_apply_on_startup(applies_update_at_start(first.as_deref()))
@@ -410,6 +417,53 @@ pub fn verify_nupkg_pes(nupkg: &Path, expected_version: &str) -> Result<(), Stri
 }
 
 /// Rejects update metadata when any asset to download lacks a SHA-256 checksum.
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02X}")).collect())
+}
+
+fn pending_packages_dir() -> Option<std::path::PathBuf> {
+    if let Ok(loc) = velopack::locator::auto_locate_app_manifest(velopack::locator::LocationContext::FromCurrentExe) {
+        return Some(loc.get_packages_dir());
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.parent()?.join("packages"))
+}
+
+/// Verifies a pending .nupkg (SHA-256 if known + Authenticode/PE metadata) and purges it if untrusted.
+pub fn verify_pending_package(asset: &velopack::VelopackAsset) -> Result<(), String> {
+    let Some(dir) = pending_packages_dir() else {
+        return Err("cannot locate packages directory".to_string());
+    };
+    let pkg_path = dir.join(&asset.FileName);
+    let res = (|| -> Result<(), String> {
+        if !asset.SHA256.trim().is_empty() {
+            let got = sha256_file_hex(&pkg_path)?;
+            if !got.eq_ignore_ascii_case(asset.SHA256.trim()) {
+                return Err(format!("pending package {} SHA-256 mismatch", asset.FileName));
+            }
+        }
+        verify_nupkg_pes(&pkg_path, &asset.Version)
+    })();
+    if let Err(ref reason) = res {
+        let _ = std::fs::remove_file(&pkg_path);
+        log::warn!("update: purged untrusted pending package {}: {reason}", pkg_path.display());
+    }
+    res
+}
+
 pub fn validate_update_checksums(info: &UpdateInfo) -> Result<(), String> {
     if info.TargetFullRelease.SHA256.trim().is_empty() {
         return Err(format!("update {} is missing a SHA-256 checksum", info.TargetFullRelease.Version));
@@ -431,6 +485,12 @@ pub fn check(download: bool) {
         return;
     };
     if let Some(ready) = um.get_update_pending_restart() {
+        if signing_channel_enabled() {
+            if let Err(e) = verify_pending_package(&ready) {
+                set(State::Failed(e));
+                return;
+            }
+        }
         learn_importance(&ready.Version);
         set(State::Ready(ready.Version));
         return;

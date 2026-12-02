@@ -57,7 +57,7 @@ impl UpdateSource for HttpSource {
         let asset_url = url.join(&asset.FileName)?;
 
         info!("About to download from URL '{}' to file '{:?}'", asset_url, local_file);
-        download::download_url_to_file(asset_url.as_str(), local_file, self.options.as_ref(), move |p| {
+        download::download_url_to_file_capped(asset_url.as_str(), local_file, self.options.as_ref(), Some(crate::download::download_byte_cap(asset.Size)), move |p| {
             if let Some(progress_sender) = &progress_sender {
                 let _ = progress_sender.send(p);
             }
