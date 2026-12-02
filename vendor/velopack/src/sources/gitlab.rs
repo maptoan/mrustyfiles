@@ -130,7 +130,7 @@ impl UpdateSource for GitlabSource {
         let options = self.get_http_options("application/octet-stream");
         for release in &releases {
             if let Ok(url) = self.get_asset_url_from_name(release, &asset.FileName) {
-                return download_git_release_entry(&url, &options, local_file, progress_sender);
+                return download_git_release_entry(&url, &options, local_file, Some(crate::download::download_byte_cap(asset.Size)), progress_sender);
             }
         }
         Err(Error::Other(format!("Could not find asset '{}' in any GitLab release.", asset.FileName)))

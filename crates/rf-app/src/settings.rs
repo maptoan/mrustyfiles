@@ -1248,7 +1248,7 @@ impl Default for Settings {
             run_in_background: false,
             show_perf_info: false,
             notify_long_ops: true,
-            auto_update: true,
+            auto_update: false, // FORK-ONLY
             beta_updates: false,
             first_start_ms: 0,
             starts: 0,

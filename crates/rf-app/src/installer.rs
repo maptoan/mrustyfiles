@@ -10,9 +10,34 @@ use std::time::Duration;
 use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
-pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
+pub const REPO: &str = "https://github.com/maptoan/mrustyfiles"; // FORK-ONLY
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
+
+/// Pinned Authenticode signer subject for rustyfiles binaries (empty = unsigned channel).
+pub const RF_SIGNER_SUBJECT: &str = match option_env!("RF_SIGNER_SUBJECT") {
+    Some(s) => s,
+    None => "",
+};
+
+/// Pinned Authenticode signer subject for Velopack Squirrel.exe (empty = valid + timestamped only).
+pub const RF_SQUIRREL_SUBJECT: &str = match option_env!("RF_SQUIRREL_SUBJECT") {
+    Some(s) => s,
+    None => "",
+};
+
+pub fn signing_channel_enabled() -> bool {
+    !RF_SIGNER_SUBJECT.trim().is_empty()
+}
+
+fn register_package_verifier() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if signing_channel_enabled() {
+        ONCE.call_once(|| {
+            velopack::set_package_verifier(|path, asset| verify_nupkg_pes(path, &asset.Version));
+        });
+    }
+}
 
 /// Whether a process started with this first argument may apply a waiting update as it starts. Velopack does that before any code
 /// of ours runs, and it ends every running rustyfiles process to do it.
@@ -33,6 +58,14 @@ pub fn applies_update_at_start(first_arg: Option<&str>) -> bool {
 
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
+    register_package_verifier();
+    if signing_channel_enabled() {
+        if let Some(um) = manager() {
+            if let Some(pending) = um.get_update_pending_restart() {
+                let _ = verify_pending_package(&pending);
+            }
+        }
+    }
     let first = std::env::args().nth(1);
     VelopackApp::build()
         .set_auto_apply_on_startup(applies_update_at_start(first.as_deref()))
@@ -134,23 +167,89 @@ fn any_important(releases: &[(String, String)], current: &str, target: &str) -> 
 
 /// Reads the latest releases' notes from GitHub and remembers whether the update to `target` is an important one. One request, only
 /// when an update was downloaded; on any failure the update is an ordinary one. Blocking.
-fn learn_importance(target: &str) {
+/// Fetches recent non-draft releases from the configured GitHub repository: (tag_name, body, prerelease).
+fn fetch_github_releases() -> Result<Vec<(String, String, bool)>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
     let api = REPO.replace("https://github.com/", "https://api.github.com/repos/") + "/releases?per_page=15";
-    let releases: Vec<(String, String)> = agent
+    let mut resp = agent
         .get(api)
         .header("User-Agent", format!("rustyfiles/{}", version()))
         .header("Accept", "application/vnd.github+json")
         .call()
-        .ok()
-        .filter(|r| r.status() == 200)
-        .and_then(|mut r| r.body_mut().read_to_string().ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+        .map_err(|e| e.to_string())?;
+    if resp.status() != 200 {
+        return Err(format!("GitHub API HTTP {}", resp.status()));
+    }
+    let text = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let arr = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|e| e.to_string())?
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "GitHub API returned non-array".to_string())?;
+    Ok(arr
         .into_iter()
         .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-        .filter_map(|r| Some((r["tag_name"].as_str()?.to_string(), r["body"].as_str().unwrap_or("").to_string())))
+        .filter_map(|r| {
+            Some((
+                r["tag_name"].as_str()?.to_string(),
+                r["body"].as_str().unwrap_or("").to_string(),
+                r["prerelease"].as_bool().unwrap_or(false),
+            ))
+        })
+        .collect())
+}
+
+/// Decision for a manual update check. Pure. // FORK-ONLY
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManualCheckAction {
+    UpToDate,
+    OpenReleasesPage(String),
+    VelopackFlow,
+}
+
+/// Decides what a manual update check should do based on signing channel status, latest release, and current version. Pure. // FORK-ONLY
+pub fn decide_manual_check(signing_enabled: bool, latest_version: Option<&str>, current_version: &str) -> ManualCheckAction {
+    if signing_enabled {
+        return ManualCheckAction::VelopackFlow;
+    }
+    let Some(latest) = latest_version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ManualCheckAction::UpToDate;
+    };
+    let latest_clean = latest.trim_start_matches("v");
+    match (version_parts(latest_clean), version_parts(current_version)) {
+        (Some(new), Some(cur)) if new > cur => ManualCheckAction::OpenReleasesPage(latest_clean.to_string()),
+        _ => ManualCheckAction::UpToDate,
+    }
+}
+
+/// Checks GitHub Releases of the fork without touching Velopack download or apply. // FORK-ONLY
+fn check_fork_releases() {
+    set(State::Checking);
+    let releases = match fetch_github_releases() {
+        Ok(r) => r,
+        Err(e) => {
+            set(State::Failed(e));
+            return;
+        }
+    };
+    let include_betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), &version());
+    let newest = releases
+        .into_iter()
+        .filter(|(_, _, pre)| include_betas || !*pre)
+        .filter_map(|(tag, _, _)| version_parts(&tag).map(|parts| (parts, tag)))
+        .max_by_key(|(parts, _)| *parts)
+        .map(|(_, tag)| tag);
+    match decide_manual_check(false, newest.as_deref(), &version()) {
+        ManualCheckAction::OpenReleasesPage(v) => set(State::Available(v)),
+        ManualCheckAction::UpToDate | ManualCheckAction::VelopackFlow => set(State::UpToDate),
+    }
+}
+
+fn learn_importance(target: &str) {
+    let releases: Vec<(String, String)> = fetch_github_releases()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(tag, body, _)| (tag, body))
         .collect();
     let important = any_important(&releases, &version(), target);
     if important {
@@ -233,6 +332,7 @@ pub fn takes_betas(switch_on: bool, this_version: &str) -> bool {
 }
 
 fn manager() -> Option<UpdateManager> {
+    register_package_verifier();
     let betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
     UpdateManager::new(GithubSource::new(REPO, None, betas), None, None).ok()
 }
@@ -272,15 +372,191 @@ pub fn deltas_are_the_smaller_download(deltas: &[u64], full: u64) -> bool {
 /// update. I don't want to update anything, until I do it myself."): the About page's "Check for updates" button downloaded what it
 /// found whatever "Download updates automatically" said. With that switch off a check now only looks. Blocking: call off the UI
 /// thread.
+struct TempVerifyDir(std::path::PathBuf);
+
+impl Drop for TempVerifyDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn subject_matches(sig: &rf_win::signature::Signature, expected: &str) -> bool {
+    let want = expected.trim();
+    sig.subject_dn.eq_ignore_ascii_case(want) || (!want.contains("=") && sig.signer.eq_ignore_ascii_case(want))
+}
+
+/// Verifies Authenticode trust, timestamp countersignature, optional pinned signer subject,
+/// and optional PE ProductName / ProductVersion metadata for a single PE file.
+pub fn verify_single_pe(
+    pe_path: &Path,
+    expected_subject: &str,
+    expected_product: Option<&str>,
+    expected_version: Option<&str>,
+) -> Result<(), String> {
+    let sigs = rf_win::signature::read(pe_path)
+        .ok_or_else(|| format!("{} has no embedded Authenticode signature", pe_path.display()))?;
+    if let Err(reason) = &sigs.verdict {
+        return Err(format!("{} failed WinVerifyTrust: {reason}", pe_path.display()));
+    }
+    let want_subject = expected_subject.trim();
+    let has_valid_sig = sigs.list.iter().any(|s| {
+        s.timestamp_ms.is_some() && (want_subject.is_empty() || subject_matches(s, want_subject))
+    });
+    if !has_valid_sig {
+        return Err(format!(
+            "{} signature missing required timestamp or subject mismatch (expected {:?})",
+            pe_path.display(),
+            want_subject
+        ));
+    }
+    if expected_product.is_some() || expected_version.is_some() {
+        let info = rf_win::pe::info(pe_path)
+            .ok_or_else(|| format!("{} is not a valid PE image", pe_path.display()))?;
+        if let Some(prod) = expected_product {
+            if info.product.as_deref() != Some(prod) {
+                return Err(format!(
+                    "{} ProductName mismatch: expected {:?}, got {:?}",
+                    pe_path.display(),
+                    prod,
+                    info.product
+                ));
+            }
+        }
+        if let Some(ver) = expected_version {
+            let want = ver.strip_prefix("v").unwrap_or(ver);
+            if info.product_version.as_deref() != Some(want) {
+                return Err(format!(
+                    "{} ProductVersion mismatch: expected {:?}, got {:?}",
+                    pe_path.display(),
+                    want,
+                    info.product_version
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extracts and verifies Authenticode + PE metadata for all required binaries in a .nupkg.
+pub fn verify_nupkg_pes(nupkg: &Path, expected_version: &str) -> Result<(), String> {
+    if RF_SIGNER_SUBJECT.trim().is_empty() {
+        return Err("unsigned channel".to_string());
+    }
+    let bundle = velopack::bundle::load_bundle_from_file(nupkg)
+        .map_err(|e| format!("failed to open package {}: {e}", nupkg.display()))?;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = TempVerifyDir(std::env::temp_dir().join(format!("rf-pe-verify-{}-{n}", std::process::id())));
+    std::fs::create_dir_all(&tmp.0)
+        .map_err(|e| format!("failed to create temp dir: {e}"))?;
+
+    const REQUIRED_PES: [(&str, bool); 5] = [
+        ("rustyfiles.exe", true),
+        ("directlook.exe", true),
+        ("rustyfiles-shellguard.exe", true),
+        ("rustyfiles_dialog.dll", true),
+        ("Squirrel.exe", false),
+    ];
+
+    for (pe_name, is_ours) in REQUIRED_PES {
+        let dest = tmp.0.join(pe_name);
+        bundle
+            .extract_zip_predicate_to_path(
+                |entry| {
+                    let base = entry.rsplit(['/', '\\']).next().unwrap_or(entry);
+                    base.eq_ignore_ascii_case(pe_name)
+                },
+                &dest,
+            )
+            .map_err(|e| format!("missing or unreadable {pe_name} in package: {e}"))?;
+        if is_ours {
+            verify_single_pe(&dest, RF_SIGNER_SUBJECT, Some("rustyfiles"), Some(expected_version))?;
+        } else {
+            verify_single_pe(&dest, RF_SQUIRREL_SUBJECT, None, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Rejects update metadata when any asset to download lacks a SHA-256 checksum.
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02X}")).collect())
+}
+
+fn pending_packages_dir() -> Option<std::path::PathBuf> {
+    if let Ok(loc) = velopack::locator::auto_locate_app_manifest(velopack::locator::LocationContext::FromCurrentExe) {
+        return Some(loc.get_packages_dir());
+    }
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.parent()?.join("packages"))
+}
+
+/// Verifies a pending .nupkg (SHA-256 if known + Authenticode/PE metadata) and purges it if untrusted.
+pub fn verify_pending_package(asset: &velopack::VelopackAsset) -> Result<(), String> {
+    let Some(dir) = pending_packages_dir() else {
+        return Err("cannot locate packages directory".to_string());
+    };
+    let pkg_path = dir.join(&asset.FileName);
+    let res = (|| -> Result<(), String> {
+        if !asset.SHA256.trim().is_empty() {
+            let got = sha256_file_hex(&pkg_path)?;
+            if !got.eq_ignore_ascii_case(asset.SHA256.trim()) {
+                return Err(format!("pending package {} SHA-256 mismatch", asset.FileName));
+            }
+        }
+        verify_nupkg_pes(&pkg_path, &asset.Version)
+    })();
+    if let Err(ref reason) = res {
+        let _ = std::fs::remove_file(&pkg_path);
+        log::warn!("update: purged untrusted pending package {}: {reason}", pkg_path.display());
+    }
+    res
+}
+
+pub fn validate_update_checksums(info: &UpdateInfo) -> Result<(), String> {
+    if info.TargetFullRelease.SHA256.trim().is_empty() {
+        return Err(format!("update {} is missing a SHA-256 checksum", info.TargetFullRelease.Version));
+    }
+    for delta in &info.DeltasToTarget {
+        if delta.SHA256.trim().is_empty() {
+            return Err(format!("delta {} is missing a SHA-256 checksum", delta.FileName));
+        }
+    }
+    Ok(())
+}
+
 pub fn check(download: bool) {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_check(download);
+    }
+    if !signing_channel_enabled() {
+        check_fork_releases();
+        return;
     }
     let Some(um) = manager() else {
         set(State::NotInstalled);
         return;
     };
     if let Some(ready) = um.get_update_pending_restart() {
+        if signing_channel_enabled() {
+            if let Err(e) = verify_pending_package(&ready) {
+                set(State::Failed(e));
+                return;
+            }
+        }
         learn_importance(&ready.Version);
         set(State::Ready(ready.Version));
         return;
@@ -313,6 +589,10 @@ pub fn download_available() {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_download();
     }
+    if !signing_channel_enabled() {
+        check_fork_releases();
+        return;
+    }
     let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
     match (kept, manager()) {
         (Some(info), Some(um)) => fetch(&um, info),
@@ -322,6 +602,10 @@ pub fn download_available() {
 
 /// Downloads `info` and makes it the update applied at the next start.
 fn fetch(um: &UpdateManager, info: UpdateInfo) {
+    if let Err(e) = validate_update_checksums(&info) {
+        set(State::Failed(e));
+        return;
+    }
     let v = info.TargetFullRelease.Version.clone();
     set(State::Downloading(v.clone(), 0));
     // Velopack reports 0–100 on a channel; mirror it into the state while it downloads
@@ -388,6 +672,9 @@ pub async fn redraw_while_busy(cx: &mut gpui_kit::AsyncApp) {
 
 /// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced).
 pub fn restart_to_update() {
+    if !signing_channel_enabled() {
+        return;
+    }
     let Some(um) = manager() else { return };
     let pending = PENDING.lock().unwrap().clone();
     rf_win::single_instance::send_to(&crate::look::ipc::app_name(), &crate::look::ipc::Msg::Quit.encode());
@@ -616,5 +903,104 @@ mod important_tests {
         assert!(!any_important(&list, "0.8.5", "0.8.6"), "the important one is after the target");
         assert!(!any_important(&[rel("v0.8.7", false)], "0.8.6", "0.8.7"));
         assert!(!any_important(&list, "x", "0.8.9"), "an unreadable version: ordinary");
+    }
+
+    #[test]
+    fn empty_sha256_is_rejected() {
+        let mut info = super::UpdateInfo::default();
+        info.TargetFullRelease.Version = "1.0.7".into();
+        info.TargetFullRelease.FileName = "rustyfiles-1.0.7-full.nupkg".into();
+        info.TargetFullRelease.SHA1 = "2AAE6C35C94FCFB415DBE95F408B9CE91EE846ED".into();
+        assert!(super::validate_update_checksums(&info).is_err());
+
+        info.TargetFullRelease.SHA256 = "B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9".into();
+        assert!(super::validate_update_checksums(&info).is_ok());
+
+        info.DeltasToTarget.push(velopack::VelopackAsset {
+            FileName: "rustyfiles-1.0.7-delta.nupkg".into(),
+            SHA256: String::new(),
+            ..Default::default()
+        });
+        assert!(super::validate_update_checksums(&info).is_err());
+    }
+
+    #[test]
+    fn unsigned_pe_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("rf-pe-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("unsigned.exe");
+        std::fs::write(&f, b"MZ not signed").unwrap();
+        let res = super::verify_single_pe(&f, "CN=Test", Some("rustyfiles"), Some("1.0.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn notepad_with_wrong_subject_is_rejected() {
+        let notepad = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
+        if !notepad.exists() {
+            return;
+        }
+        let res = super::verify_single_pe(notepad, "CN=Not Microsoft At All", None, None);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn microsoft_pe_with_matching_subject_and_metadata_is_accepted() {
+        let candidates = [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ];
+        for c in candidates {
+            let p = std::path::Path::new(c);
+            if let Some(sigs) = rf_win::signature::read(p) {
+                if sigs.verdict.is_ok() {
+                    if let Some(sig) = sigs.list.iter().find(|s| s.timestamp_ms.is_some() && !s.subject_dn.is_empty()) {
+                        let info = rf_win::pe::info(p).unwrap();
+                        let res = super::verify_single_pe(
+                            p,
+                            &sig.subject_dn,
+                            info.product.as_deref(),
+                            info.product_version.as_deref(),
+                        );
+                        assert!(res.is_ok(), "failed for {c}: {res:?}");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod manual_check_tests {
+    use super::{ManualCheckAction, decide_manual_check};
+
+    #[test]
+    fn manual_check_with_signing_enabled_uses_velopack() {
+        assert_eq!(decide_manual_check(true, Some("v2.0.0"), "1.0.0"), ManualCheckAction::VelopackFlow);
+        assert_eq!(decide_manual_check(true, None, "1.0.0"), ManualCheckAction::VelopackFlow);
+    }
+
+    #[test]
+    fn manual_check_unsigned_opens_releases_page_when_newer() {
+        assert_eq!(
+            decide_manual_check(false, Some("v1.0.8"), "1.0.7"),
+            ManualCheckAction::OpenReleasesPage("1.0.8".to_string())
+        );
+        assert_eq!(
+            decide_manual_check(false, Some("1.1.0"), "1.0.7"),
+            ManualCheckAction::OpenReleasesPage("1.1.0".to_string())
+        );
+    }
+
+    #[test]
+    fn manual_check_unsigned_is_up_to_date_when_same_older_or_missing() {
+        assert_eq!(decide_manual_check(false, Some("v1.0.7"), "1.0.7"), ManualCheckAction::UpToDate);
+        assert_eq!(decide_manual_check(false, Some("1.0.6"), "1.0.7"), ManualCheckAction::UpToDate);
+        assert_eq!(decide_manual_check(false, None, "1.0.7"), ManualCheckAction::UpToDate);
+        assert_eq!(decide_manual_check(false, Some(""), "1.0.7"), ManualCheckAction::UpToDate);
+        assert_eq!(decide_manual_check(false, Some("invalid"), "1.0.7"), ManualCheckAction::UpToDate);
     }
 }

@@ -14673,5 +14673,11 @@
   "key": "en:Open anyway",
   "tr": "Yine de aç",
   "en": "Open anyway"
+ },
+ {
+  "id": "3bc7e60d",
+  "key": "en:Open releases page",
+  "tr": "Sürüm sayfasını aç",
+  "en": "Open releases page"
  }
 ]

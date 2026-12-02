@@ -24,6 +24,8 @@ use crate::wide::wide;
 pub struct Signature {
     /// Signer's name (certificate subject's simple display name, e.g. "Microsoft Corporation").
     pub signer: String,
+    /// Full X.500 Subject distinguished name (CERT_NAME_RDN_TYPE).
+    pub subject_dn: String,
     /// Issuer's simple name ("Microsoft Code Signing PCA 2011").
     pub issuer: String,
     /// "sha256", "sha1"… (the signer info's digest algorithm).
@@ -48,7 +50,7 @@ impl Default for Signatures {
 
 impl Default for Signature {
     fn default() -> Self {
-        Signature { signer: String::new(), issuer: String::new(), digest: String::new(), timestamp_ms: None }
+        Signature { signer: String::new(), subject_dn: String::new(), issuer: String::new(), digest: String::new(), timestamp_ms: None }
     }
 }
 
@@ -215,6 +217,9 @@ unsafe fn parse_signer(msg: *const c_void, store: HCERTSTORE) -> Option<(Signatu
             };
             sig.signer = name(0);
             sig.issuer = name(1);
+            let mut rdn = [0u16; 1024];
+            let rdn_n = CertGetNameStringW(ctx as *const CERT_CONTEXT, 2, 0, None, Some(&mut rdn));
+            sig.subject_dn = String::from_utf16_lossy(&rdn[..(rdn_n as usize).saturating_sub(1)]);
             let _ = CertFreeCertificateContext(Some(ctx));
         }
 
