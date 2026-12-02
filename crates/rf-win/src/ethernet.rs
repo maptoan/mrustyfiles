@@ -119,7 +119,7 @@ pub fn set_enabled(name: &str, on: bool) -> Outcome {
     let Ok(netsh) = crate::sysprog::system32("netsh.exe") else {
         return Outcome::Failed;
     };
-    let netsh_w = wide(&netsh);
+    let netsh_w = crate::wide::wide(&netsh);
     let args = wide(&netsh_args(name, on));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
