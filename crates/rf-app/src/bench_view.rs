@@ -634,10 +634,10 @@ fn save_picture(cx: &mut App) {
 
 fn copy_text(window: &Window, cx: &mut App) {
     let _ = window;
-    with_link(cx, |r, link, cx| {
-        cx.write_to_clipboard(ClipboardItem::new_string(summary_text(r, link)));
-        note(t!("Sonuçlar panoya kopyalandı"), cx);
-    });
+    let Some(r) = state(cx).results.clone() else { return };
+    let link = share_link(&r);
+    cx.write_to_clipboard(ClipboardItem::new_string(summary_text(&r, &link)));
+    note(t!("Sonuçlar panoya kopyalandı"), cx);
 }
 
 // ---------------------------------------------------------------- page
@@ -1045,7 +1045,11 @@ fn star_card(p: &Palette, r: &Results) -> AnyElement {
 
 fn share_card(p: &Palette, note_text: Option<String>) -> AnyElement {
     let social = |id: &'static str, label: &'static str, make: fn(&Results, &str) -> String| {
-        button(id, p, L::Send, label, false, move |_, cx| with_link(cx, move |r, link, _| open_url(make(r, link))))
+        button(id, p, L::Send, label, false, move |_, cx| {
+            let Some(r) = state(cx).results.clone() else { return };
+            let link = share_link(&r);
+            open_url(make(&r, &link));
+        })
     };
     shell(p)
         .p_4()
@@ -1060,7 +1064,8 @@ fn share_card(p: &Palette, note_text: Option<String>) -> AnyElement {
                         .flex_1()
                         .min_w_0()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child(t!("Arkadaşlarına öner")))
-                        .child(div().text_sm().text_color(p.text_secondary).child(t!("Sonuç kartını paylaş: bilgisayarının özellikleri ve süreler tek bir görselde."))),
+                        .child(div().text_sm().text_color(p.text_secondary).child(t!("Sonuç kartını paylaş: bilgisayarının özellikleri ve süreler tek bir görselde.")))
+                        .child(div().text_xs().text_color(p.text_secondary).child(crate::i18n::tx("Kısa bağlantı oluşturmak donanım ve test verilerini rustyfiles.com sitesine gönderir.", "Creating a short link sends your hardware and benchmark data to rustyfiles.com."))),
                 )
                 .children(note_text.map(|n| div().text_sm().text_color(p.accent).child(n))),
         )
@@ -1072,9 +1077,15 @@ fn share_card(p: &Palette, note_text: Option<String>) -> AnyElement {
                 .child(button("bench-save-card", p, L::Download, t!("Kartı kaydet"), false, |_, cx| save_picture(cx)))
                 .child(button("bench-copy-text", p, L::Copy, t!("Metni kopyala"), false, |w, cx| copy_text(w, cx)))
                 .child(button("bench-copy-link", p, L::Link, t!("Bağlantıyı kopyala"), false, |_, cx| {
+                    let Some(r) = state(cx).results.clone() else { return };
+                    let link = share_link(&r);
+                    cx.write_to_clipboard(ClipboardItem::new_string(link));
+                    note(t!("Bağlantı kopyalandı"), cx);
+                }))
+                .child(button("bench-short-link", p, L::Link, crate::i18n::tx("Kısa bağlantı oluştur", "Create short link"), false, |_, cx| {
                     with_link(cx, |_, link, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(link.to_string()));
-                        note(t!("Bağlantı kopyalandı"), cx);
+                        note(crate::i18n::tx("Kısa bağlantı kopyalandı", "Short link copied"), cx);
                     })
                 }))
                 .child(social("bench-x", "X", |r, l| format!("https://twitter.com/intent/tweet?text={}&url={}", enc(&headline(r)), enc(l))))
@@ -1120,5 +1131,27 @@ mod tests {
         let c = super::count(2_330_750);
         assert!(c == "2.330.750" || c == "2,330,750", "{c}");
         assert_eq!(super::count(999), "999");
+    }
+
+    #[test]
+    fn share_link_is_local_without_network() {
+        let r = crate::bench::Results {
+            when: 1_700_000_000_000,
+            version: "1.0.0".into(),
+            machine: rf_win::bench::Machine {
+                cpu: "Test CPU".into(),
+                cores: 8,
+                ram_gb: 16,
+                windows: "Windows 11".into(),
+                disk: "SSD".into(),
+            },
+            open: Vec::new(),
+            engines: Default::default(),
+        };
+        let a = super::share_link(&r);
+        let b = super::share_link(&r);
+        assert_eq!(a, b);
+        assert!(a.starts_with("https://rustyfiles.com/r/"));
+        assert!(a.len() > "https://rustyfiles.com/r/".len());
     }
 }

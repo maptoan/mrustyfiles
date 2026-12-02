@@ -2399,5 +2399,9 @@
  "6c618e39": "Ctrl+9 chuyển đến thẻ cuối cùng",
  "b1ad206c": "Khi tắt, Ctrl+9 chuyển đến thẻ thứ 9.",
  "3f3722c7": "Cảnh báo mật khẩu FTP",
- "efabd72c": "FTP truyền thông tin đăng nhập dưới dạng văn bản rõ. Tránh nhập mật khẩu trực tiếp vào URL."
+ "efabd72c": "FTP truyền thông tin đăng nhập dưới dạng văn bản rõ. Tránh nhập mật khẩu trực tiếp vào URL.",
+ "26544b20": "Tạo liên kết ngắn sẽ gửi dữ liệu phần cứng và kết quả đo hiệu năng lên rustyfiles.com.",
+ "f8408e8a": "Tạo liên kết ngắn",
+ "7c8e4256": "Đã sao chép liên kết ngắn",
+ "94680ec6": "Đã xóa mật khẩu khỏi URL được ghim"
 }

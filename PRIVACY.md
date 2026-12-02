@@ -9,13 +9,15 @@ installing or operating it. The connections it can make are listed here, each wi
 | Connection | When | What is sent | How to turn it off |
 |---|---|---|---|
 | **Updates** from GitHub (`api.github.com`, `github.com`) | Every two hours, only while Settings › About › "Download updates automatically" is on, and when you press "Check for updates" | An ordinary request for the list of releases, then the download of the new version | Turn "Download updates automatically" off |
-| **Add-on catalogue** from GitHub (`raw.githubusercontent.com`) | When you open Settings › Add-ons, and when you install an add-on | An ordinary request for the catalogue file and the add-on's download | Do not open the Add-ons page |
+| **Add-on catalogue & HyperDownload** from GitHub (`raw.githubusercontent.com`, `github.com`) | When you open Settings › Add-ons, and when you install or update an add-on | An ordinary request for `addons.json` and the add-on's release archive (e.g. HyperDownload). Once installed, HyperDownload only downloads URLs you ask it to download | Do not open the Add-ons page or install add-ons |
 | **Weather in the Dock** from Open-Meteo (`api.open-meteo.com`, `geocoding-api.open-meteo.com`) | Only when the experimental Dock is on AND you typed a city, or turned on "Use my location" (both off by default); every 30 minutes | The city you typed, or your position rounded to about a kilometre | Leave the city empty and "Use my location" off |
 | **Web search** in HyperSearch | Only when you pick "Search the web" | Your search text, to the search engine you chose, in your browser | Do not pick a web result |
-| **Ferry** (files to your other computers) | Only when you turn Ferry on (off by default) | Device discovery and the files you send, on your local network only, directly between your devices | Leave Ferry off |
+| **Ferry** (files to your other computers) | Only when you turn Ferry on (off by default) | Announces your computer's Ferry name / hostname over mDNS on your local network for device discovery, and transfers the files you send directly between your devices on the LAN | Leave Ferry off |
+| **Speed test short link** (`rustyfiles.com/api/r`) | Only when you explicitly click "Create short link" in Settings › Speed test | Your hardware summary (CPU, cores, RAM, Windows version, disk type) and benchmark timings to store and return a short URL. "Copy text" and "Copy link" build a local URL and make no network request | Do not click "Create short link" |
+| **Git remotes** | Only when you open a Git folder or run Git actions (status, fetch, pull, push) | `git` connects to the repository's configured remote using your Git credentials | Do not run Git remote actions |
 | **Links** (GitHub, the website, Discord, donations, the speed test's share link) | Only when you click them | Your browser opens the page | Do not click them |
 
-Network folders, FTP servers and phones you open are reached because you opened them, with the credentials you gave Windows or the app.
+Network folders, FTP servers and phones you open are reached because you opened them, with the credentials you gave Windows or the app (URL passwords are stripped when pinning or exporting/importing settings).
 
 ## Third parties
 

@@ -3371,6 +3371,7 @@ impl Workspace {
     }
 
     fn set_pinned(&mut self, path: PathBuf, pin: bool, cx: &mut Context<Self>) {
+        let path = if pin { crate::settings_transfer::sanitize_pin_path(path, cx) } else { path };
         let mut list = self.current_pins(cx);
         if !pin {
             list.retain(|p| *p != path);
