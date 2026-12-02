@@ -109,6 +109,52 @@ pub fn zone_blocked(path: &Path) -> bool {
     })
 }
 
+const MAX_ZONE_BYTES: usize = 4096;
+
+/// Reads the raw `<path>:Zone.Identifier` NTFS alternate data stream (up to 4 KiB).
+#[cfg(windows)]
+pub fn read_zone_identifier(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(zone_stream(path)).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_ZONE_BYTES as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+#[cfg(not(windows))]
+pub fn read_zone_identifier(_path: &Path) -> Option<Vec<u8>> {
+    None
+}
+
+/// Writes raw bytes to `<path>:Zone.Identifier`. Ignores `ERROR_NOT_SUPPORTED` / `ERROR_INVALID_NAME`
+/// (e.g. FAT32/exFAT volumes without alternate data streams) with a debug log.
+#[cfg(windows)]
+pub fn write_zone_identifier(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_NAME: i32 = 123;
+    match std::fs::write(zone_stream(path), data) {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.raw_os_error(), Some(ERROR_NOT_SUPPORTED | ERROR_INVALID_NAME)) => {
+            log::debug!("cannot write Zone.Identifier for {}: {e}", path.display());
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn write_zone_identifier(_path: &Path, _data: &[u8]) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Copies the `Zone.Identifier` stream from `src` to `dst`, if `src` has one.
+pub fn copy_zone_identifier(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(data) = read_zone_identifier(src) {
+        write_zone_identifier(dst, &data)?;
+    }
+    Ok(())
+}
+
 /// The named data streams of a file or folder (NTFS alternate data streams): (name, bytes).
 /// The unnamed stream, which is the file's own content, is left out. Empty on file systems
 /// without streams and for items that can't be read.
@@ -412,6 +458,22 @@ mod tests {
         std::fs::write(super::zone_stream(&p), "[ZoneTransfer]\r\nZoneId=1\r\n").unwrap();
         assert!(!super::zone_blocked(&p));
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn zone_identifier_roundtrip_and_missing() {
+        let p = std::env::temp_dir().join(format!("rf-zone-rw-{}.bin", std::process::id()));
+        std::fs::write(&p, b"hello").unwrap();
+        assert_eq!(super::read_zone_identifier(&p), None);
+        let payload = b"[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/\r\n";
+        super::write_zone_identifier(&p, payload).unwrap();
+        assert_eq!(super::read_zone_identifier(&p).as_deref(), Some(payload.as_slice()));
+        let p2 = std::env::temp_dir().join(format!("rf-zone-rw2-{}.bin", std::process::id()));
+        std::fs::write(&p2, b"world").unwrap();
+        super::copy_zone_identifier(&p, &p2).unwrap();
+        assert_eq!(super::read_zone_identifier(&p2).as_deref(), Some(payload.as_slice()));
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_file(&p2).unwrap();
     }
 
     use super::*;
