@@ -3,13 +3,13 @@
 //! instead of linking libgit2: no extra binary size, and identical results to the command line
 //! (ignore rules, submodules, sparse checkout, ...). Blocking: call off the UI thread.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
@@ -497,6 +497,166 @@ fn is_watched_program_key(key: &str) -> bool {
     )
 }
 
+const LFS_HOOK_NAMES: &[&str] = &["post-checkout", "post-commit", "post-merge", "pre-push"];
+const HOOK_INSPECT_LIMIT: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+enum HookHashKind {
+    StandardLfs,
+    Custom([u8; 32]),
+}
+
+fn is_safe_lfs_guard_msg(stmt: &str) -> bool {
+    let s = stmt.trim();
+    if s.contains('$') || s.contains('`') {
+        return false;
+    }
+    let rest = s.strip_prefix(">&2").map(str::trim_start).unwrap_or(s);
+    let after_cmd = if let Some(r) = rest.strip_prefix("printf") {
+        r
+    } else if let Some(r) = rest.strip_prefix("echo") {
+        r
+    } else {
+        return false;
+    };
+    if !after_cmd.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let after_ws = after_cmd.trim_start();
+    let msg = after_ws.strip_prefix(">&2").map(str::trim_start).unwrap_or(after_ws);
+    let Some(inner) = msg.strip_prefix('"').and_then(|m| m.strip_suffix('"')) else {
+        return false;
+    };
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return false;
+        }
+    }
+    !escaped
+}
+
+fn is_exit_stmt(s: &str) -> bool {
+    if s == "exit" {
+        return true;
+    }
+    s.strip_prefix("exit")
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace) && rest.trim().bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_safe_lfs_guard_line(line: &str) -> bool {
+    let line = line.trim();
+    if !line.starts_with("command -v git-lfs") || line.contains('$') || line.contains('`') || line.contains("&&") {
+        return false;
+    }
+    let mut segs = line.split(';');
+    let Some(seg0) = segs.next() else {
+        return false;
+    };
+    let rest0 = seg0.trim()["command -v git-lfs".len()..].trim();
+    if !rest0.is_empty() {
+        let (lhs, rhs) = match rest0.split_once("||") {
+            Some((l, r)) => (l.trim(), Some(r.trim())),
+            None => (rest0, None),
+        };
+        if !matches!(lhs, "" | ">/dev/null" | ">/dev/null 2>&1" | "> /dev/null 2>&1") {
+            return false;
+        }
+        if let Some(r) = rhs {
+            let r = r.strip_prefix('{').map(str::trim_start).unwrap_or(r);
+            let r = r.strip_suffix('}').map(str::trim_end).unwrap_or(r);
+            if !r.is_empty() && !is_safe_lfs_guard_msg(r) && !is_exit_stmt(r) {
+                return false;
+            }
+        }
+    }
+    for seg in segs {
+        let s = seg.trim().strip_suffix('}').map(str::trim_end).unwrap_or(seg.trim());
+        if s.is_empty() || is_exit_stmt(s) || is_safe_lfs_guard_msg(s) {
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn is_standard_lfs_hook(name: &str, bytes: &[u8]) -> bool {
+    if !LFS_HOOK_NAMES.contains(&name) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let expected_exec = format!("git lfs {name} \"$@\"");
+    let mut seen_guard = false;
+    let mut seen_exec = false;
+    let mut seen_shebang = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "#!/bin/sh" {
+            if seen_shebang || seen_guard || seen_exec {
+                return false;
+            }
+            seen_shebang = true;
+            continue;
+        }
+        if line.starts_with("#!") {
+            return false;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if !seen_guard && is_safe_lfs_guard_line(line) {
+            seen_guard = true;
+            continue;
+        }
+        if !seen_exec && line == expected_exec {
+            seen_exec = true;
+            continue;
+        }
+        return false;
+    }
+    seen_guard && seen_exec
+}
+
+fn classify_hook_file(name: &str, path: &Path) -> HookHashKind {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return HookHashKind::Custom(Sha256::digest(b"UNREADABLE").into());
+    };
+    let mut buf = Vec::new();
+    let Ok(n) = file.by_ref().take((HOOK_INSPECT_LIMIT + 1) as u64).read_to_end(&mut buf) else {
+        return HookHashKind::Custom(Sha256::digest(b"UNREADABLE").into());
+    };
+    if n <= HOOK_INSPECT_LIMIT && is_standard_lfs_hook(name, &buf) {
+        return HookHashKind::StandardLfs;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&buf);
+    if n > HOOK_INSPECT_LIMIT {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(k) => hasher.update(&chunk[..k]),
+                Err(_) => {
+                    hasher.update(b"UNREADABLE");
+                    break;
+                }
+            }
+        }
+    }
+    HookHashKind::Custom(hasher.finalize().into())
+}
+
 pub fn inspect_repo_programs(root: &Path) -> Result<RepoInspection> {
     check_unc_includes(root)?;
     let wt_enabled = worktree_config_enabled(root).ok_or_else(|| anyhow::anyhow!("extensions.worktreeConfig okunamadı"))?;
@@ -528,7 +688,8 @@ pub fn inspect_repo_programs(root: &Path) -> Result<RepoInspection> {
         }
     }
 
-    let mut hook_meta: Vec<(String, u64, u128)> = Vec::new();
+    let mut hook_names: Vec<String> = Vec::new();
+    let mut hook_hashes: BTreeMap<String, HookHashKind> = BTreeMap::new();
     let mut findings: Vec<String> = config_findings
         .iter()
         .map(|(k, v)| if v.is_empty() { k.clone() } else { format!("{k} = {v}") })
@@ -559,19 +720,24 @@ pub fn inspect_repo_programs(root: &Path) -> Result<RepoInspection> {
                 if meta.is_dir() {
                     continue;
                 }
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                hook_meta.push((name, meta.len(), mtime));
+                let kind = classify_hook_file(&name, &ent.path());
+                hook_names.push(name.clone());
+                hook_hashes.insert(name, kind);
             }
         }
     }
-    hook_meta.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, _, _) in &hook_meta {
+    hook_names.sort();
+    for name in &hook_names {
         findings.push(format!("hook: {name}"));
+    }
+
+    let has_lfs_filter = config_findings
+        .iter()
+        .any(|(k, _)| k.to_ascii_lowercase().starts_with("filter.lfs."));
+    if has_lfs_filter {
+        for &lfs_name in LFS_HOOK_NAMES {
+            hook_hashes.entry(lfs_name.to_string()).or_insert(HookHashKind::StandardLfs);
+        }
     }
 
     let mut hasher = Sha256::new();
@@ -587,13 +753,21 @@ pub fn inspect_repo_programs(root: &Path) -> Result<RepoInspection> {
         hasher.update(hp.as_bytes());
         hasher.update(b"\0");
     }
-    for (name, size, mtime) in &hook_meta {
-        hasher.update(b"H:");
-        hasher.update(name.as_bytes());
-        hasher.update(b":");
-        hasher.update(size.to_le_bytes());
-        hasher.update(mtime.to_le_bytes());
-        hasher.update(b"\0");
+    for (name, kind) in &hook_hashes {
+        match kind {
+            HookHashKind::StandardLfs => {
+                hasher.update(b"HLFS:");
+                hasher.update(name.as_bytes());
+                hasher.update(b"\0");
+            }
+            HookHashKind::Custom(digest) => {
+                hasher.update(b"H:");
+                hasher.update(name.as_bytes());
+                hasher.update(b":");
+                hasher.update(digest);
+                hasher.update(b"\0");
+            }
+        }
     }
     let inspect_hash = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
     let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -2232,6 +2406,8 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         let lfs_marker = dir.join("lfs-ran");
         let lfs_cmd = format!("echo x > \"{}\" && cat", lfs_marker.display()).replace(char::from(92), "/");
         assert!(git(&dir, &["config", "filter.lfs.clean", &lfs_cmd]));
+        assert!(git(&dir, &["config", "filter.lfs.smudge", "cat"]));
+        assert!(git(&dir, &["config", "filter.lfs.process", ""]));
         std::fs::write(dir.join(".gitattributes"), "*.bin filter=lfs").unwrap();
         std::fs::write(dir.join("data.bin"), "abc").unwrap();
 
@@ -2447,6 +2623,57 @@ u UU N... 100644 100644 100644 100644 a b c conflict.txt\0\
         c.arg("--version").creation_flags(CREATE_NO_WINDOW);
         assert!(git_program::check(&c).is_ok());
         assert!(status(&fx.repo).is_ok());
+    }
+
+    #[test]
+    fn inspect_repo_programs_normalizes_standard_lfs_hooks_and_hashes_custom_content() {
+        let dir = std::env::temp_dir().join(format!("rf-git-lfs-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !git(&dir, &["init", "-q", "."]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        configure(&dir);
+        assert!(git(&dir, &["config", "filter.lfs.clean", "git-lfs clean -- %f"]));
+
+        let insp_before = inspect_repo_programs(&dir).unwrap();
+        let hooks_dir = dir.join(".git/hooks");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+
+        for hook in LFS_HOOK_NAMES {
+            let body = format!(
+                "#!/bin/sh\ncommand -v git-lfs >/dev/null 2>&1 || {{ printf >&2 \"\\nThis repository is configured for Git LFS but 'git-lfs' was not found on your path. If you no longer wish to use Git LFS, remove this hook by deleting '.git/hooks/{hook}'.\\n\\n\"; exit 2; }}\n",
+            ) + &format!("git lfs {hook} \"$@\"\n");
+            std::fs::write(hooks_dir.join(hook), body).unwrap();
+        }
+
+        let insp_after = inspect_repo_programs(&dir).unwrap();
+        assert_eq!(insp_before.inspect_hash, insp_after.inspect_hash);
+        for hook in LFS_HOOK_NAMES {
+            assert!(
+                insp_after.findings.iter().any(|f| f == &format!("hook: {hook}")),
+                "findings={:?}",
+                insp_after.findings
+            );
+        }
+
+        // Adding an extra command line to a standard LFS hook name must invalidate normalization
+        let dirty_body = "#!/bin/sh\ncommand -v git-lfs >/dev/null 2>&1 || { printf >&2 \"missing\"; exit 2; }\necho evil\ngit lfs post-checkout \"$@\"\n";
+        std::fs::write(hooks_dir.join("post-checkout"), dirty_body).unwrap();
+        let insp_dirty = inspect_repo_programs(&dir).unwrap();
+        assert_ne!(insp_before.inspect_hash, insp_dirty.inspect_hash);
+        assert!(insp_dirty.findings.iter().any(|f| f == "hook: post-checkout"));
+
+        // Modifying a non-LFS custom hook content must change inspect_hash
+        let custom_hook = hooks_dir.join("pre-commit");
+        std::fs::write(&custom_hook, "#!/bin/sh\nexit 0\n").unwrap();
+        let insp_custom1 = inspect_repo_programs(&dir).unwrap();
+        std::fs::write(&custom_hook, "#!/bin/sh\necho modified\nexit 0\n").unwrap();
+        let insp_custom2 = inspect_repo_programs(&dir).unwrap();
+        assert_ne!(insp_custom1.inspect_hash, insp_custom2.inspect_hash);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
