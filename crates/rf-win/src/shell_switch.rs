@@ -56,7 +56,7 @@ fn set_at(winlogon: &str, guard: &Path, on: bool) -> windows::core::Result<()> {
             }
         }
         key.set_string("Shell", value_for(guard))
-    } else if let Ok(backup) = key.get_string(SHELL_BACKUP).filter(|b| !b.trim().is_empty()) {
+    } else if let Some(backup) = key.get_string(SHELL_BACKUP).ok().filter(|b| !b.trim().is_empty()) {
         key.set_string("Shell", backup)?;
         key.remove_value(SHELL_BACKUP)
     } else {
