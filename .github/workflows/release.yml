@@ -40,7 +40,8 @@ jobs:
       - name: Unsigned release warning
         if: env.SIGNPATH_API_TOKEN == ''
         shell: pwsh
-        run: echo "UNSIGNED RELEASE: SIGNPATH_API_TOKEN not set; signing and auto-update feed will be skipped"
+        run: |
+          echo "UNSIGNED RELEASE: SIGNPATH_API_TOKEN not set; signing and auto-update feed will be skipped"
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           toolchain: "1.100.1"
