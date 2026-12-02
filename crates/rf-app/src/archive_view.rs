@@ -376,12 +376,9 @@ pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &
             None => groups.push((a, vec![i], vec![inner])),
         }
     }
-    static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     for (archive, idx, inners) in groups {
         let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
+        let dir = create_unique_temp_dir(&stem)?;
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
         opts.max_bytes = max_bytes;
@@ -401,17 +398,60 @@ pub fn extract_items_max(paths: &[PathBuf], max_bytes: Option<u64>, cancelled: &
     Ok(out)
 }
 
-/// Deletes extraction folders older than two days (an app may still have a newer one open).
-pub fn clean_temp() {
-    let Ok(rd) = std::fs::read_dir(temp_root()) else { return };
-    let old = std::time::Duration::from_secs(2 * 24 * 3600);
-    for e in rd.flatten() {
-        let Ok(m) = e.metadata() else { continue };
-        let age = m.created().or_else(|_| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if m.is_dir() && age.is_some_and(|a| a > old) {
-            let _ = std::fs::remove_dir_all(e.path());
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+fn create_unique_temp_dir(stem: &str) -> anyhow::Result<PathBuf> {
+    let root = temp_root();
+    std::fs::create_dir_all(&root)?;
+    for _ in 0..16 {
+        let dir = root.join(format!("{stem}-{:016x}", random_u64()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
         }
     }
+    anyhow::bail!("could not create unique temp directory")
+}
+
+fn is_reparse_point(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        m.file_type().is_symlink()
+    }
+}
+
+fn clean_temp_in(root: &Path, old: std::time::Duration) {
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    for e in rd.flatten() {
+        let path = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
+        let age = m.created().or_else(|_| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if !age.is_some_and(|a| a > old) {
+            continue;
+        }
+        if is_reparse_point(&m) {
+            if std::fs::remove_dir(&path).is_err() {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if m.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Deletes extraction folders older than two days (an app may still have a newer one open).
+pub fn clean_temp() {
+    clean_temp_in(&temp_root(), std::time::Duration::from_secs(2 * 24 * 3600));
 }
 
 /// Opens items inside archives: extracts just them (Status Center shows progress and errors),
@@ -636,6 +676,61 @@ mod tests {
         for p in [root.to_path_buf(), again[0].parent().unwrap().parent().unwrap().parent().unwrap().to_path_buf()] {
             let _ = std::fs::remove_dir_all(p);
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unique_temp_dir_uses_random_hex_and_avoids_collisions() {
+        let a = create_unique_temp_dir("arsiv").unwrap();
+        let b = create_unique_temp_dir("arsiv").unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir());
+        assert!(b.is_dir());
+        let name_a = a.file_name().unwrap().to_string_lossy();
+        assert!(name_a.starts_with("arsiv-"));
+        assert_eq!(name_a.len(), "arsiv-".len() + 16);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn clean_temp_removes_old_junction_without_touching_target() {
+        let base = std::env::temp_dir().join(format!("rf-av-cleantemp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("temp_root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let keep = outside.join("keep.txt");
+        std::fs::write(&keep, b"important").unwrap();
+
+        let link = root.join("junc");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+        }
+
+        let normal_dir = root.join("normal");
+        std::fs::create_dir_all(normal_dir.join("sub")).unwrap();
+        std::fs::write(normal_dir.join("sub").join("old.txt"), b"x").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        clean_temp_in(&root, std::time::Duration::from_millis(5));
+
+        assert!(std::fs::symlink_metadata(&link).is_err(), "junction/symlink should be removed");
+        assert!(!normal_dir.exists(), "normal old dir should be removed");
+        assert!(keep.is_file(), "target file outside temp_root must stay intact");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
