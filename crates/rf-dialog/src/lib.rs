@@ -1391,6 +1391,91 @@ mod com {
             assert_eq!(req.folder, Some(r"C:\Projects\AE".to_string()));
             assert_eq!(req.file_name, "project.aep");
         }
+
+        #[test]
+        fn panic_in_setter_poisons_dialog_and_show_delegates_to_real() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let dialog: IFileSaveDialog = Dialog::new(true).unwrap().into();
+            PANIC_SET_TITLE.with(|p| p.set(true));
+            let err = unsafe { dialog.SetTitle(w!("boom")) }.unwrap_err();
+            assert_eq!(err.code(), E_FAIL, "caught panic returns E_FAIL");
+            let err_after = unsafe { dialog.SetTitle(w!("after")) }.unwrap_err();
+            assert_eq!(err_after.code(), E_FAIL, "poisoned dialog rejects setters");
+            REAL_SHOW_COUNT.with(|c| c.set(0));
+            SKIP_REAL_SHOW.with(|s| s.set(true));
+            let _ = unsafe { dialog.Show(None) };
+            SKIP_REAL_SHOW.with(|s| s.set(false));
+            assert_eq!(REAL_SHOW_COUNT.with(|c| c.get()), 1, "poisoned Show delegates to real");
+        }
+
+        #[test]
+        fn create_and_drop_dialog_repeatedly_without_panic_or_leak() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            for _ in 0..50 {
+                for save in [false, true] {
+                    let unk = make(save).unwrap();
+                    let d: IFileDialog = unk.cast().unwrap();
+                    unsafe { d.SetTitle(w!("loop")).unwrap() };
+                    drop(d);
+                    drop(unk);
+                }
+            }
+        }
+
+        #[implement(IFileDialogEvents)]
+        struct ReentrantSink {
+            got: std::rc::Rc<RefCell<Option<String>>>,
+        }
+
+        #[allow(non_snake_case)]
+        impl IFileDialogEvents_Impl for ReentrantSink_Impl {
+            fn OnFileOk(&self, pfd: Ref<IFileDialog>) -> Result<()> {
+                let d = pfd.ok()?;
+                let path = unsafe { d.GetResult()?.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)?.to_string()? };
+                unsafe { d.SetFileName(w!("reentered.mp4"))? };
+                *self.got.borrow_mut() = Some(path);
+                Ok(())
+            }
+            fn OnFolderChanging(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<()> {
+                Ok(())
+            }
+            fn OnFolderChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+                Ok(())
+            }
+            fn OnSelectionChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+                Ok(())
+            }
+            fn OnShareViolation(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_SHAREVIOLATION_RESPONSE> {
+                Ok(FDESVR_DEFAULT)
+            }
+            fn OnTypeChange(&self, _: Ref<IFileDialog>) -> Result<()> {
+                Ok(())
+            }
+            fn OnOverwrite(&self, _: Ref<IFileDialog>, _: Ref<IShellItem>) -> Result<FDE_OVERWRITE_RESPONSE> {
+                Ok(FDEOR_DEFAULT)
+            }
+        }
+
+        #[test]
+        fn reentrant_sink_in_on_file_ok_does_not_panic_refcell() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let dialog: IFileSaveDialog = Dialog::new(true).unwrap().into();
+            let got = std::rc::Rc::new(RefCell::new(None));
+            let sink: IFileDialogEvents = ReentrantSink { got: got.clone() }.into();
+            unsafe { dialog.Advise(&sink).unwrap() };
+            let temp = std::env::temp_dir();
+            let temp = temp.canonicalize().map(|p| std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or(temp);
+            let picked = temp.join("rf-dialog-reentrant-test.mp4").to_string_lossy().into_owned();
+            CANNED.with(|c| *c.borrow_mut() = Some(crate::proto::Response { ok: true, paths: vec![picked.clone()], filter_index: 1, windows: false }));
+            unsafe { dialog.Show(None).unwrap() };
+            assert_eq!(got.borrow().as_deref(), Some(picked.as_str()));
+        }
     }
 
     /// Apps that get Windows' own dialog object, untouched (not wrapped), whatever they do with it.
