@@ -252,6 +252,7 @@ fn test_download_byte_cap() {
 
 #[test]
 fn test_download_rejects_oversized_stream() {
+    use std::io::Read;
     use std::io::Write;
     use std::net::TcpListener;
     use std::thread;
@@ -260,9 +261,29 @@ fn test_download_rejects_oversized_stream() {
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 4096];
+            let mut read_len = 0usize;
+            while read_len < req_buf.len() {
+                match stream.read(&mut req_buf[read_len..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        read_len += n;
+                        if req_buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
             let response = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n";
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.write_all(&vec![0u8; 4096]);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 256];
+            while let Ok(n) = stream.read(&mut drain) {
+                if n == 0 {
+                    break;
+                }
+            }
         }
     });
 

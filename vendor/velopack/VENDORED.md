@@ -20,3 +20,4 @@ The third change, in `src/manager.rs` (`verify_package_checksum`, `download_upda
 The fourth change, in `src/manager.rs` (`set_package_verifier`, `run_package_verifier`, `download_updates`): adds a one-time static package verification hook invoked after `verify_package_checksum` succeeds and before renaming `.partial` to `.nupkg` or extracting `Squirrel.exe`. If the hook returns an error, both `.partial` and `.nupkg` are removed.
 
 The fifth change, in `src/download.rs` and `src/sources/*`: sets a default 60-second global HTTP timeout when `HttpOptions.TimeoutMilliseconds` is unset or 0, and enforces a download byte ceiling of `asset.Size + 1 MiB` (`download_url_to_file_capped` / `download_byte_cap`) across HTTP, GitHub, GitLab, Gitea, and Flow sources.
+Cargo.lock tại thư mục này chỉ phục vụ bước test độc lập trong CI fork (bản dựng workspace vẫn theo Cargo.lock gốc), sinh bằng cargo generate-lockfile.

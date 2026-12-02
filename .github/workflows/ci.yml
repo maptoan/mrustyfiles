@@ -6,38 +6,111 @@ name: CI
 on:
   pull_request:
   workflow_dispatch:
+  push:
+    branches:
+      - poc-build
+      - 'fix/**'
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+      - name: Test (velopack)
+        run: cargo test --manifest-path vendor/velopack/Cargo.toml --lib --locked
       - name: Release build
-        run: cargo build --release -p rf-app -p rf-dialog
+        run: cargo build --release --locked -p rf-app -p rf-shellguard
+      - name: Release DLL build
+        run: cargo build --profile release-dll --locked -p rf-dialog
+      - name: Test (rf-dialog release-dll)
+        run: cargo test --profile release-dll -p rf-dialog --locked
 
   build-arm64:
     # Windows on ARM: cross-compiled on the x64 runner, so it is built but not tested (the tests above cover the shared code).
     # ring needs clang for this target; the runner image has LLVM on its PATH.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
+          toolchain: "1.100.1"
           targets: aarch64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Release build (ARM64)
-        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p rf-app -p rf-dialog -p rf-shellguard
-      - uses: actions/upload-artifact@v4
+        run: cargo build --release --locked --target aarch64-pc-windows-msvc -p rf-app -p rf-shellguard
+      - name: Release DLL build (ARM64)
+        run: cargo build --profile release-dll --locked --target aarch64-pc-windows-msvc -p rf-dialog
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rustyfiles-arm64
           path: |
             target/aarch64-pc-windows-msvc/release/rustyfiles.exe
             target/aarch64-pc-windows-msvc/release/directlook.exe
             target/aarch64-pc-windows-msvc/release/rustyfiles-shellguard.exe
-            target/aarch64-pc-windows-msvc/release/rustyfiles_dialog.dll
+            target/aarch64-pc-windows-msvc/release-dll/rustyfiles_dialog.dll
+            LICENSE
+          if-no-files-found: error
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Test (platform-independent crates)
+        run: cargo test -p rf-core -p rf-archive -p rf-nearby --locked
+      # example soak_window của rustdecoder dùng module video chỉ có trên Windows nên job Linux chỉ chạy lib test.
+      - name: Test (rustdecoder lib)
+        run: cargo test -p rustdecoder --lib --locked
+      - name: Test (velopack)
+        run: cargo test --manifest-path vendor/velopack/Cargo.toml --lib --locked
+      - name: i18n source check
+        run: python3 scripts/i18n_source.py
+      - name: i18n source diff check
+        run: git diff --exit-code -- crates/rf-app/locales/_source.json
+      # Nền vi 8 / en-GB 31 đo ngày 02/12/2026; cổng đỏ khi vượt nền
+      # (chuỗi mới phải dịch vi; en-GB chưa dịch các chuỗi mới của fork); hạ nền khi dịch bổ sung.
+      - name: i18n locale check
+        run: |
+          out=$(python3 scripts/i18n_check.py vi en-GB || true)
+          echo "$out"
+          vi_n=$(echo "$out" | sed -n "s/^vi: \([0-9]*\) problem.*/\1/p")
+          gb_n=$(echo "$out" | sed -n "s/^en-GB: \([0-9]*\) problem.*/\1/p")
+          echo "vi problems: $vi_n (baseline 8), en-GB problems: $gb_n (baseline 31)"
+          test "$vi_n" -le 8
+          test "$gb_n" -le 31
+
+  build-x64:
+    if: github.ref == 'refs/heads/poc-build' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Release build (x64)
+        run: cargo build --release --locked -p rf-app -p rf-shellguard
+      - name: Release DLL build (x64)
+        run: cargo build --profile release-dll --locked -p rf-dialog
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rustyfiles-poc-x64
+          path: |
+            target/release/rustyfiles.exe
+            target/release/directlook.exe
+            target/release/rustyfiles-shellguard.exe
+            target/release-dll/rustyfiles_dialog.dll
             LICENSE
           if-no-files-found: error
