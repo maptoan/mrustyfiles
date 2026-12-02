@@ -55,6 +55,7 @@ pub(crate) struct ParWriter {
     tx: Option<SyncSender<Job>>,
     threads: Vec<std::thread::JoinHandle<()>>,
     sh: Arc<Shared>,
+    budget: crate::Budget,
 }
 
 /// Creates `wanted` (or a free variant of its name: never overwrites) with `data`.
@@ -99,7 +100,7 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
 }
 
 impl ParWriter {
-    pub(crate) fn new(threads: usize) -> Self {
+    pub(crate) fn new(threads: usize, budget: crate::Budget) -> Self {
         let sh = Arc::new(Shared::default());
         let (tx, rx) = sync_channel::<Job>(1024);
         let rx = Arc::new(Mutex::new(rx));
@@ -109,13 +110,17 @@ impl ParWriter {
                 std::thread::Builder::new().name(format!("rf-unpack-write-{i}")).spawn(move || worker(&rx, &sh)).expect("writer thread")
             })
             .collect();
-        Self { tx: Some(tx), threads, sh }
+        Self { tx: Some(tx), threads, sh, budget }
     }
 
     /// Queues a file; waits while the queue holds more than the byte budget.
     pub(crate) fn submit(&self, wanted: PathBuf, data: Vec<u8>, mtime: Option<SystemTime>) -> Result<()> {
         self.check()?;
         let n = data.len() as u64;
+        if let Err(e) = self.budget.reserve(n) {
+            self.sh.stop.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
         {
             let mut q = self.sh.queued.lock().unwrap();
             while *q > 0 && *q + n > BUDGET && !self.sh.failed.load(Ordering::Relaxed) {
@@ -214,7 +219,7 @@ mod tests {
     #[test]
     fn writes_everything_and_renames_clashes() {
         let d = tmp("ok");
-        let pw = ParWriter::new(8);
+        let pw = ParWriter::new(8, crate::Budget::new(None));
         for i in 0..500u32 {
             pw.submit(d.join(format!("a/b{}/f{i}.txt", i % 7)), format!("içerik {i}").into_bytes(), None).unwrap();
         }
@@ -236,7 +241,7 @@ mod tests {
     fn an_error_reaches_the_reader() {
         let d = tmp("err");
         fs::write(d.join("dosya"), b"x").unwrap();
-        let pw = ParWriter::new(4);
+        let pw = ParWriter::new(4, crate::Budget::new(None));
         // a folder can't be made where a file is
         pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None).unwrap();
         let err = pw.finish().unwrap_err();
@@ -247,7 +252,7 @@ mod tests {
     #[test]
     fn abandon_and_drop_do_not_hang() {
         let d = tmp("drop");
-        let pw = ParWriter::new(2);
+        let pw = ParWriter::new(2, crate::Budget::new(None));
         for i in 0..200u32 {
             pw.submit(d.join(format!("f{i}")), vec![0; 1000], None).unwrap();
         }

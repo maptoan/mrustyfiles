@@ -79,8 +79,7 @@ pub(crate) fn mtime(e: &rarchive::Entry) -> Option<std::time::SystemTime> {
 struct Shared<'a> {
     dest: &'a Path,
     only: &'a crate::Only,
-    /// `Options::max_bytes`: the most all the writers may write.
-    max: u64,
+    budget: crate::Budget,
     done: AtomicU64,
     cancel: AtomicBool,
     stats: Mutex<ExtractStats>,
@@ -230,15 +229,15 @@ impl rarchive::Sink for DiskSink<'_> {
     fn data(&mut self, b: &[u8]) -> io::Result<()> {
         self.check_cancel()?;
         let Some(o) = self.open.as_mut() else { return Ok(()) };
+        if let Err(e) = self.sh.budget.reserve(b.len() as u64) {
+            return Err(self.fail(e));
+        }
         if let Err(x) = o.w.write_all(b) {
             let target = o.target.display().to_string();
             return Err(self.fail(anyhow::Error::new(x).context(format!("Yazılamadı: {target}"))));
         }
         o.written += b.len() as u64;
-        let done = self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed) + b.len() as u64;
-        if done > self.sh.max {
-            return Err(self.fail(crate::too_big()));
-        }
+        self.sh.done.fetch_add(b.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -281,6 +280,7 @@ pub(crate) fn extract(
     a: rarchive::Archive,
     dest: &Path,
     only: &crate::Only,
+    budget: crate::Budget,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
@@ -296,7 +296,7 @@ pub(crate) fn extract(
     let sh = Shared {
         dest,
         only,
-        max: crate::MAX_BYTES.with(|m| m.get()),
+        budget,
         done: AtomicU64::new(0),
         // a cancel that is already pending stops the first member
         cancel: AtomicBool::new(cancelled()),

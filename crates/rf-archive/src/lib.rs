@@ -67,8 +67,10 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
@@ -122,9 +124,45 @@ pub struct Options {
     pub max_bytes: Option<u64>,
 }
 
-thread_local! {
-    /// [`Options::max_bytes`] of the extraction running on this thread (the writers read it where the options do not reach).
-    static MAX_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+/// Default byte budget for skipped (`!only.wants`) entries when `Options::max_bytes` is `None`.
+const DEFAULT_SKIP_MAX_BYTES: u64 = 8 << 30;
+
+/// Shared decompression byte budget across `Extractor`, `ParWriter`, and `DiskSink`.
+#[derive(Clone)]
+pub(crate) struct Budget {
+    used: Arc<AtomicU64>,
+    max: u64,
+    explicit_max: Option<u64>,
+}
+
+impl Budget {
+    pub(crate) fn new(max_bytes: Option<u64>) -> Self {
+        Self {
+            used: Arc::new(AtomicU64::new(0)),
+            max: max_bytes.unwrap_or(u64::MAX),
+            explicit_max: max_bytes,
+        }
+    }
+
+    pub(crate) fn reserve(&self, n: u64) -> Result<()> {
+        self.reserve_against(n, self.max)
+    }
+
+    pub(crate) fn reserve_skip(&self, n: u64) -> Result<()> {
+        self.reserve_against(n, self.explicit_max.unwrap_or(DEFAULT_SKIP_MAX_BYTES))
+    }
+
+    fn reserve_against(&self, n: u64, limit: u64) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |prev| {
+                prev.checked_add(n).filter(|&next| next <= limit)
+            })
+            .map(|_| ())
+            .map_err(|_| too_big())
+    }
 }
 
 /// The error an extraction stops with when it writes more than [`Options::max_bytes`].
@@ -136,7 +174,10 @@ fn too_big() -> anyhow::Error {
 /// can decode to terabytes, and listing it read all of them (a private security report). Bigger is shown with no size.
 const LIST_DECODE_MAX: u64 = 1 << 30;
 
-/// The most members a tar listing reads.
+/// The most bytes [`list_with`] decodes while listing a tar stream.
+const LIST_TAR_DECODE_MAX: u64 = 2 << 30;
+
+/// The most members a tar listing or extraction reads.
 const LIST_TAR_MAX: usize = 2_000_000;
 
 /// The `Options::only` matcher.
@@ -606,6 +647,30 @@ pub fn list(path: &Path) -> Result<Vec<ArchiveEntry>> {
     list_with(path, &Options::default())
 }
 
+
+fn list_tar<R: Read>(stream: R, max_entries: usize) -> Result<Vec<ArchiveEntry>> {
+    let mut out = Vec::new();
+    let mut ar = tar::Archive::new(stream.take(LIST_TAR_DECODE_MAX));
+    for (seen, e) in ar.entries().context("Tar okunamadı")?.enumerate() {
+        anyhow::ensure!(seen < max_entries, "Tar arşivinde çok fazla girdi var");
+        let e = e.context("Tar girdisi okunamadı")?;
+        let h = e.header();
+        let t = h.entry_type();
+        if !(t.is_file() || t.is_dir() || t.is_contiguous()) {
+            continue;
+        }
+        out.push(ArchiveEntry {
+            path: String::from_utf8_lossy(&e.path_bytes()).into_owned(),
+            size: if t.is_dir() { 0 } else { h.size().unwrap_or(0) },
+            packed: 0,
+            is_dir: t.is_dir(),
+            modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
+            encrypted: false,
+        });
+    }
+    Ok(out)
+}
+
 /// [`list`] with options (password). Zip names are never encrypted, so a zip lists without a
 /// password; a 7z with encrypted headers fails with [`PasswordError`] when none / a wrong one is given.
 pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
@@ -662,28 +727,8 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
         Kind::Rar => rar::list(path, opts),
         Kind::Iso => iso::list(path, opts),
         k if is_tar(k) => {
-            let mut out = Vec::new();
             let counter = Rc::new(Cell::new(0));
-            let stream = open_stream(k, path, counter)?;
-            let mut ar = tar::Archive::new(stream);
-            for e in ar.entries().context("Tar okunamadı")? {
-                let e = e.context("Tar girdisi okunamadı")?;
-                anyhow::ensure!(out.len() < LIST_TAR_MAX, "Tar arşivinde çok fazla girdi var");
-                let h = e.header();
-                let t = h.entry_type();
-                if !(t.is_file() || t.is_dir() || t.is_contiguous()) {
-                    continue;
-                }
-                out.push(ArchiveEntry {
-                    path: String::from_utf8_lossy(&e.path_bytes()).into_owned(),
-                    size: if t.is_dir() { 0 } else { h.size().unwrap_or(0) },
-                    packed: 0,
-                    is_dir: t.is_dir(),
-                    modified_ms: h.mtime().ok().and_then(tar_mtime).map_or(0, mtime_ms),
-                    encrypted: false,
-                });
-            }
-            Ok(out)
+            list_tar(open_stream(k, path, counter)?, LIST_TAR_MAX)
         }
         k => {
             // Single compressed file.
@@ -808,9 +853,8 @@ struct Extractor<'a> {
     /// Set when reading from the archive (not writing to disk) failed.
     read_failed: bool,
     only: Only,
-    /// [`Options::max_bytes`], and what the finished members wrote.
-    max: u64,
-    written_all: u64,
+    /// Shared byte budget across all writers and skipped entries.
+    budget: Budget,
 }
 
 impl<'a> Extractor<'a> {
@@ -833,13 +877,17 @@ impl<'a> Extractor<'a> {
             last_emit: 0,
             read_failed: false,
             only: Only::default(),
-            max: MAX_BYTES.with(|m| m.get()),
-            written_all: 0,
+            budget: Budget::new(None),
         }
     }
 
     fn only(mut self, only: Only) -> Self {
         self.only = only;
+        self
+    }
+
+    fn budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
         self
     }
 
@@ -871,7 +919,20 @@ impl<'a> Extractor<'a> {
         self.check_cancel()?;
         if !self.only.wants(rel) {
             // read past it: some readers (solid 7z) expect each member to be consumed
-            io::copy(r, &mut io::sink()).with_context(|| format!("Arşiv girdisi okunamadı: {display}"))?;
+            loop {
+                self.check_cancel()?;
+                let k = match r.read(&mut self.buf) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        self.read_failed = true;
+                        return Err(anyhow::Error::new(e).context(format!("Arşiv girdisi okunamadı: {display}")));
+                    }
+                };
+                if k == 0 {
+                    break;
+                }
+                self.budget.reserve_skip(k as u64)?;
+            }
             return Ok(());
         }
         let wanted = self.dest.join(rel);
@@ -913,12 +974,10 @@ impl<'a> Extractor<'a> {
                 if k == 0 {
                     break;
                 }
+                self.budget.reserve(k as u64)?;
                 w.write_all(&self.buf[..k]).with_context(|| format!("Yazılamadı: {}", target.display()))?;
                 n += k as u64;
                 self.done += k as u64;
-                if self.written_all.saturating_add(n) > self.max {
-                    return Err(too_big());
-                }
                 self.emit(display, false);
             }
             w.flush()?;
@@ -931,7 +990,6 @@ impl<'a> Extractor<'a> {
         drop(file);
         match res {
             Ok(n) => {
-                self.written_all = self.written_all.saturating_add(n);
                 self.stats.files += 1;
                 self.stats.bytes += n;
                 Ok(())
@@ -969,21 +1027,13 @@ pub fn extract_with(
 ) -> Result<ExtractStats> {
     let kind = kind_of(archive).with_context(|| format!("Desteklenmeyen arşiv türü: {}", archive.display()))?;
     fs::create_dir_all(dest_dir).with_context(|| format!("Klasör oluşturulamadı: {}", dest_dir.display()))?;
-    // the limit for this extraction's writers, put back however it ends
-    struct Limit(u64);
-    impl Drop for Limit {
-        fn drop(&mut self) {
-            MAX_BYTES.with(|m| m.set(self.0));
-        }
-    }
-    let _limit = Limit(MAX_BYTES.with(|m| m.replace(opts.max_bytes.unwrap_or(u64::MAX))));
     match kind {
         Kind::Zip => extract_zip(archive, dest_dir, opts, progress, cancelled),
         Kind::SevenZ => extract_7z(archive, dest_dir, opts, progress, cancelled),
         Kind::Rar => rar::extract(archive, dest_dir, opts, progress, cancelled),
         Kind::Iso => iso::extract(archive, dest_dir, opts, progress, cancelled),
         k if is_tar(k) => extract_tar(k, archive, dest_dir, opts, progress, cancelled),
-        k => extract_single(k, archive, dest_dir, progress, cancelled),
+        k => extract_single(k, archive, dest_dir, Budget::new(opts.max_bytes), progress, cancelled),
     }
 }
 
@@ -999,7 +1049,7 @@ fn extract_zip(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(&opts.only), progress, cancelled);
+        return own::extract(a, dest, &Only::new(&opts.only), Budget::new(opts.max_bytes), progress, cancelled);
     }
     let mut za = zip::ZipArchive::new(BufReader::new(open_source(archive)?)).context("Zip dosyası okunamadı")?;
     // Validate every name first so a hostile archive writes nothing at all.
@@ -1019,7 +1069,7 @@ fn extract_zip(
         let Some(pw) = pw else { return Err(PasswordError::Required.into()) };
         zip_open(&mut za, i, Some(pw))?;
     }
-    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only));
+    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only)).budget(Budget::new(opts.max_bytes));
     for i in 0..za.len() {
         let mut f = zip_open(&mut za, i, pw)?;
         let name = names::entry_name(f.name_raw(), f.name().context("Zip girdi adı çözülemedi")?).into_owned();
@@ -1104,7 +1154,7 @@ fn extract_7z(
         if a.needs_password() {
             a.verify_password().map_err(own::map_err)?;
         }
-        return own::extract(a, dest, &Only::new(&opts.only), progress, cancelled);
+        return own::extract(a, dest, &Only::new(&opts.only), Budget::new(opts.max_bytes), progress, cancelled);
     }
     let ar = open_7z_archive(archive, opts)?;
     let encrypted = sz_is_encrypted(&ar);
@@ -1119,7 +1169,7 @@ fn extract_7z(
             total += e.size;
         }
     }
-    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only));
+    let mut ex = Extractor::new(dest, total, None, progress, cancelled).only(Only::new(&opts.only)).budget(Budget::new(opts.max_bytes));
     let mut failure: Option<anyhow::Error> = None;
     let res = reader.for_each_entries(|e, r| {
         let mut step = || -> Result<()> {
@@ -1162,12 +1212,15 @@ fn extract_tar(
 ) -> Result<ExtractStats> {
     let total = source_len(archive)?;
     let counter = Rc::new(Cell::new(0u64));
-    let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(&opts.only));
+    let budget = Budget::new(opts.max_bytes);
+    let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(&opts.only)).budget(budget.clone());
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
-    let pw = parwrite::ParWriter::new(parwrite::threads());
+    let pw = parwrite::ParWriter::new(parwrite::threads(), budget);
     let res = (|| -> Result<()> {
-        for e in ar.entries().context("Tar okunamadı")? {
+        for (seen, e) in ar.entries().context("Tar okunamadı")?.enumerate() {
+            anyhow::ensure!(seen < LIST_TAR_MAX, "Tar arşivinde çok fazla girdi var");
+            ex.check_cancel()?;
             let mut e = e.context("Tar girdisi okunamadı")?;
             pw.check()?;
             let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
@@ -1181,6 +1234,7 @@ fn extract_tar(
                 let Some(rel) = sanitize(&name)? else { continue };
                 let size = e.header().size().unwrap_or(u64::MAX);
                 if !ex.only.wants(&rel) {
+                    ex.budget.reserve_skip(size)?;
                     // not selected: the tar reader skips its data
                     continue;
                 }
@@ -1221,12 +1275,13 @@ fn extract_single(
     kind: Kind,
     archive: &Path,
     dest: &Path,
+    budget: Budget,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
     let meta = fs::metadata(archive)?;
     let counter = Rc::new(Cell::new(0u64));
-    let mut ex = Extractor::new(dest, source_len(archive)?, Some(counter.clone()), progress, cancelled);
+    let mut ex = Extractor::new(dest, source_len(archive)?, Some(counter.clone()), progress, cancelled).budget(budget);
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context("Geçersiz dosya adı")?;
@@ -2891,5 +2946,121 @@ mod tests {
     fn formats_listed() {
         assert!(formats().contains(&"7z") && formats().contains(&"tar.zst"));
         assert!(is_supported(Path::new("a.TAR.GZ")) && !is_supported(Path::new("a.docx")));
+    }
+
+    #[test]
+    fn tar_parwriter_max_bytes_stops_and_never_exceeds_limit() {
+        let out = tmp("tar_pw_cap");
+        let arch = out.join("many.tar");
+        {
+            let mut tb = tar::Builder::new(File::create(&arch).unwrap());
+            for i in 0..10u32 {
+                let data = vec![b"a"[0]; 1024];
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                tb.append_data(&mut h, format!("f{i}.bin"), &data[..]).unwrap();
+            }
+            tb.finish().unwrap();
+        }
+        let dest = out.join("dest");
+        let cap = 3000u64;
+        let opts = Options { max_bytes: Some(cap), ..Default::default() };
+        let err = extract_with(&arch, &dest, &opts, &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("büyük"), "{err:#}");
+        let mut written = 0u64;
+        if let Ok(rd) = fs::read_dir(&dest) {
+            for ent in rd.flatten() {
+                if let Ok(m) = ent.metadata() {
+                    if m.is_file() {
+                        written += m.len();
+                    }
+                }
+            }
+        }
+        assert!(written <= cap, "written {written} exceeded cap {cap}");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn skipped_entry_counts_toward_budget_and_stops_when_over_limit() {
+        let out = tmp("skip_budget");
+        let src_dir = out.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let big = src_dir.join("ignored.bin");
+        let small = src_dir.join("wanted.txt");
+        fs::write(&big, vec![0x42u8; 128 << 10]).unwrap();
+        fs::write(&small, b"ok").unwrap();
+
+        let arch_tar = out.join("mix.tar");
+        compress(&[big.clone(), small.clone()], &arch_tar, Format::Tar, 0, &mut |_| {}, &|| false).unwrap();
+        let opts = Options { only: vec!["wanted.txt".into()], max_bytes: Some(4096), ..Default::default() };
+        let err = extract_with(&arch_tar, &out.join("dest_tar"), &opts, &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("büyük"), "{err:#}");
+
+        let dest_ex = out.join("dest_ex");
+        fs::create_dir_all(&dest_ex).unwrap();
+        let mut nop = |_| {};
+        let mut ex = Extractor::new(&dest_ex, 128 << 10, None, &mut nop, &|| false)
+            .only(Only::new(&["wanted.txt".into()]))
+            .budget(Budget::new(Some(4096)));
+        let mut big_reader = io::Cursor::new(vec![0x42u8; 128 << 10]);
+        let err = ex.file(Path::new("ignored.bin"), "ignored.bin", &mut big_reader, None).unwrap_err();
+        assert!(format!("{err:#}").contains("büyük"), "{err:#}");
+
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn list_tar_many_symlinks_exceeds_entry_cap_without_hanging() {
+        let mut buf = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut buf);
+            for i in 0..25u32 {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Symlink);
+                h.set_size(0);
+                h.set_mode(0o777);
+                tb.append_link(&mut h, format!("link_{i}"), "target").unwrap();
+            }
+            tb.finish().unwrap();
+        }
+        let err = list_tar(&buf[..], 10).unwrap_err();
+        assert!(format!("{err:#}").contains("fazla girdi"), "{err:#}");
+    }
+
+    #[test]
+    fn extract_tar_and_zip_under_max_bytes_succeed() {
+        let out = tmp("under_cap");
+        let arch_tar = out.join("ok.tar");
+        {
+            let mut tb = tar::Builder::new(File::create(&arch_tar).unwrap());
+            for i in 0..5u32 {
+                let data = vec![b"x"[0]; 512];
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                tb.append_data(&mut h, format!("f{i}.txt"), &data[..]).unwrap();
+            }
+            tb.finish().unwrap();
+        }
+        let arch_zip = out.join("ok.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch_zip).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            zw.start_file("hello.bin", o).unwrap();
+            zw.write_all(&vec![b"z"[0]; 2048]).unwrap();
+            zw.finish().unwrap();
+        }
+        let opts = Options { max_bytes: Some(1 << 20), ..Default::default() };
+        let st_tar = extract_with(&arch_tar, &out.join("dest_tar"), &opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st_tar.files, 5);
+        assert_eq!(st_tar.bytes, 2560);
+        let st_zip = extract_with(&arch_zip, &out.join("dest_zip"), &opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st_zip.files, 1);
+        assert_eq!(st_zip.bytes, 2048);
+        let _ = fs::remove_dir_all(&out);
     }
 }
