@@ -252,7 +252,7 @@ pub(crate) fn run_plan(dir: &std::path::Path, pairs: &[(String, String)]) -> Vec
                 dead.insert(s.to.clone());
             } else if let Some(orig) = orig_of_tmp.get(&s.from) {
                 // moving back in failed: put the file back under its original name
-                let _ = std::fs::rename(dir.join(&s.from), dir.join(orig));
+                let _ = rf_win::fileops::rename_no_replace(&dir.join(&s.from), &dir.join(orig));
             }
         } else if !temp_names.contains(&s.to) {
             let from = orig_of_tmp.get(&s.from).cloned().unwrap_or_else(|| s.from.clone());

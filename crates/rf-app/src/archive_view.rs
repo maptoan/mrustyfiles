@@ -110,6 +110,43 @@ pub fn needs_password_now(archive: &Path) -> bool {
     options(archive).password.is_none() && rf_archive::needs_password(archive).unwrap_or(false)
 }
 
+/// Estimated total uncompressed byte size of `archive` from its listing.
+pub fn estimated_unpacked_bytes(archive: &Path) -> u64 {
+    rf_archive::list_with(archive, &options(archive))
+        .map(|es| es.iter().map(|e| e.size).fold(0u64, u64::saturating_add))
+        .unwrap_or(0)
+}
+
+/// Available free bytes on the volume containing `dest` (walking up to the nearest existing ancestor).
+pub fn free_space_at(dest: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut cur = dest;
+    while !cur.exists() {
+        cur = cur.parent()?;
+    }
+    let w: Vec<u16> = cur.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    let ok = unsafe {
+        windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            windows::core::PCWSTR(w.as_ptr()),
+            Some(&mut free),
+            None,
+            None,
+        )
+    }
+    .is_ok();
+    ok.then_some(free)
+}
+
+/// Returns `Some((needed, free))` when estimated unpacked size exceeds free space at `dest`.
+pub fn space_shortfall(archives: &[PathBuf], dest: &Path) -> Option<(u64, u64)> {
+    let free = free_space_at(dest)?;
+    let needed = archives
+        .iter()
+        .fold(0u64, |acc, a| acc.saturating_add(estimated_unpacked_bytes(a)));
+    (needed > free).then_some((needed, free))
+}
+
 /// Paste / drop into an archive's folder view: adds `sources` under `inner`.
 pub fn add_into(cx: &mut gpui_kit::App, archive: PathBuf, inner: PathBuf, sources: Vec<PathBuf>) {
     let title = format!("{} {} → {}", t!("Arşive ekleniyor:"), crate::i18n::items(sources.len()), rf_core::history::display_name(&archive));

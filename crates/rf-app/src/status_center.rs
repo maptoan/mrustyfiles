@@ -1283,22 +1283,75 @@ pub enum ExtractTo {
     SmartInto(std::path::PathBuf),
 }
 
+fn start_extract_batch(cx: &mut App, archives: Vec<std::path::PathBuf>, need: Vec<bool>, to: ExtractTo) {
+    let mut ask = Vec::new();
+    for (a, need) in archives.into_iter().zip(need) {
+        if need { ask.push(a) } else { extract_now(cx, a, to.clone()) }
+    }
+    ask.reverse();
+    ask_then_extract(cx, ask, to);
+}
+
 /// Extracts each archive as its own job. Protected ones ask for their password one after the
-/// other (probed off the UI thread); the others start at once.
+/// other (probed off the UI thread); the others start at once. Checks destination free space first.
 pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo) {
+    let dest_dir = match &to {
+        ExtractTo::Into(d) | ExtractTo::SmartInto(d) => d.clone(),
+        ExtractTo::Here | ExtractTo::Folder => archives
+            .first()
+            .and_then(|a| a.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::path::PathBuf::from(".")),
+    };
     let probe = cx.background_spawn({
         let list = archives.clone();
-        async move { list.iter().map(|a| crate::archive_view::needs_password_now(a)).collect::<Vec<bool>>() }
+        async move {
+            let need = list.iter().map(|a| crate::archive_view::needs_password_now(a)).collect::<Vec<bool>>();
+            let shortfall = crate::archive_view::space_shortfall(&list, &dest_dir);
+            (need, shortfall)
+        }
     });
     cx.spawn(async move |cx| {
-        let need = probe.await;
+        let (need, shortfall) = probe.await;
         cx.update(|cx| {
-            let mut ask = Vec::new();
-            for (a, need) in archives.into_iter().zip(need) {
-                if need { ask.push(a) } else { extract_now(cx, a, to.clone()) }
+            if shortfall.is_some() {
+                if let Some(w) = cx.active_window() {
+                    let archives2 = archives.clone();
+                    let need2 = need.clone();
+                    let to2 = to.clone();
+                    let shown = w
+                        .update(cx, |_, window, cx| {
+                            crate::prompt::show(
+                                crate::i18n::tx("Yetersiz disk alanı", "Not enough free space"),
+                                Some(
+                                    crate::i18n::tx(
+                                        "Hedef sürücüde yeterli boş alan olmayabilir. Yine de çıkarmaya devam edilsin mi?",
+                                        "The destination drive may not have enough free space. Continue extracting anyway?",
+                                    )
+                                    .to_string(),
+                                ),
+                                None,
+                                vec![
+                                    crate::prompt::Button::new(
+                                        crate::i18n::tx("Yine de çıkar", "Extract anyway"),
+                                        crate::prompt::Kind::Primary,
+                                        move |_, _, cx| {
+                                            start_extract_batch(cx, archives2.clone(), need2.clone(), to2.clone());
+                                            Ok(())
+                                        },
+                                    ),
+                                    crate::prompt::Button::cancel(),
+                                ],
+                                window,
+                                cx,
+                            );
+                        })
+                        .is_ok();
+                    if shown {
+                        return;
+                    }
+                }
             }
-            ask.reverse();
-            ask_then_extract(cx, ask, to);
+            start_extract_batch(cx, archives, need, to);
         });
     })
     .detach();

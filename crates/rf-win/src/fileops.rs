@@ -817,4 +817,37 @@ mod tests {
         watcher.join().unwrap();
         let _ = std::fs::remove_file(&src);
     }
+
+    #[test]
+    fn rename_no_replace_collision_numbers_without_overwriting() {
+        let base = std::env::temp_dir().join(format!("rf-fileops-norepl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("a.txt");
+        let existing = base.join("b.txt");
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&existing, b"old").unwrap();
+
+        let err = rename_no_replace(&src, &existing).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+
+        let mut dest = existing.clone();
+        let mut n = 2u32;
+        loop {
+            match rename_no_replace(&src, &dest) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n <= 100 => {
+                    dest = base.join(rf_core::organize::numbered_name("b.txt", n));
+                    n += 1;
+                }
+                Err(e) => panic!("unexpected rename error: {e}"),
+            }
+        }
+        assert_eq!(dest.file_name().unwrap().to_string_lossy(), "b (2).txt");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!src.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
