@@ -712,6 +712,11 @@ impl Inner {
         insert_cooldown(&mut map, ip, std::time::Instant::now(), PAIR_COOLDOWN, MAX_PAIR_COOLDOWNS);
     }
 
+    pub(crate) fn has_pairing(&self, peer: &str) -> bool {
+        let map = self.pairings.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(peer).is_some_and(|w| !w.tx.is_closed())
+    }
+
     pub(crate) fn can_replace_crossing_pairing(&self, peer: &str, outgoing: bool) -> bool {
         let map = self.pairings.lock().unwrap_or_else(|e| e.into_inner());
         map.get(peer).is_some_and(|w| !w.tx.is_closed() && (w.outgoing == outgoing || crossing_winner(&self.me.id, peer, outgoing)))

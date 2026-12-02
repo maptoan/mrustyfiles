@@ -1037,6 +1037,10 @@ async fn pair(
                         return Ok(());
                     }
                 }
+            } else if inner.has_pairing(peer_id) {
+                log::info!("nearby: pairing with {peer_id} started both ways at once; the other one goes on");
+                conn.close(3u32.into(), b"pairing crossed");
+                return Ok(());
             } else {
                 conn.close(4u32.into(), b"pairing busy");
                 return Ok(());
