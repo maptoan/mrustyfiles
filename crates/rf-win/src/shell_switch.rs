@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+const SHELL_BACKUP: &str = "RustyFilesShellBackup";
 
 /// The guard's file name, next to rustyfiles.exe in an installed copy.
 pub const GUARD_FILE: &str = "rustyfiles-shellguard.exe";
@@ -40,18 +41,36 @@ pub fn is_on(guard: &Path) -> bool {
     current().is_some_and(|v| names_guard(&v, guard))
 }
 
-/// Turns it on (from the next sign-in) or off (Explorer at the next sign-in). Off deletes the value only when it names a guard of
-/// ours: a shell the user set up some other way is left alone.
-pub fn set(guard: &Path, on: bool) -> windows::core::Result<()> {
-    let key = windows_registry::CURRENT_USER.create(WINLOGON)?;
+/// Whether `value` names this exact `guard` path (unquoted, case-insensitive).
+pub fn ours(value: &str, guard: &Path) -> bool {
+    names_guard(value, guard)
+}
+
+fn set_at(winlogon: &str, guard: &Path, on: bool) -> windows::core::Result<()> {
+    let key = windows_registry::CURRENT_USER.create(winlogon)?;
     if on {
+        if let Ok(prev) = key.get_string("Shell") {
+            let has_backup = key.get_string(SHELL_BACKUP).is_ok_and(|b| !b.trim().is_empty());
+            if !prev.trim().is_empty() && !ours(&prev, guard) && !has_backup {
+                key.set_string(SHELL_BACKUP, prev)?;
+            }
+        }
         key.set_string("Shell", value_for(guard))
+    } else if let Ok(backup) = key.get_string(SHELL_BACKUP).filter(|b| !b.trim().is_empty()) {
+        key.set_string("Shell", backup)?;
+        key.remove_value(SHELL_BACKUP)
     } else {
         match key.get_string("Shell") {
-            Ok(v) if v.to_ascii_lowercase().contains(&GUARD_FILE.to_ascii_lowercase()) => key.remove_value("Shell"),
+            Ok(v) if ours(&v, guard) => key.remove_value("Shell"),
             _ => Ok(()),
         }
     }
+}
+
+/// Turns it on (from the next sign-in) or off (Explorer at the next sign-in). Saves any prior non-ours `Shell` value to
+/// `SHELL_BACKUP` and restores it on off; without a backup, deletes `Shell` only when it names this exact guard.
+pub fn set(guard: &Path, on: bool) -> windows::core::Result<()> {
+    set_at(WINLOGON, guard, on)
 }
 
 #[cfg(test)]
@@ -65,5 +84,40 @@ mod tests {
         assert!(names_guard(&value_for(g), g));
         assert!(names_guard(r"c:\users\me\appdata\local\rustyfiles\current\RUSTYFILES-SHELLGUARD.EXE", g));
         assert!(!names_guard("explorer.exe", g));
+        assert!(ours(&value_for(g), g));
+        assert!(ours(r"c:\users\me\appdata\local\rustyfiles\current\RUSTYFILES-SHELLGUARD.EXE", g));
+        assert!(!ours(r"C:\Other\Dir\rustyfiles-shellguard.exe", g));
+    }
+
+    #[test]
+    fn set_backups_and_restores_prior_shell_and_respects_full_path() {
+        let root = format!(r"Software\rustyfiles-shell-test-{}", std::process::id());
+        let g = Path::new(r"C:\Users\Me\AppData\Local\rustyfiles\current\rustyfiles-shellguard.exe");
+        let k = windows_registry::CURRENT_USER.create(&root).unwrap();
+        k.set_string("Shell", "custom-shell.exe").unwrap();
+
+        set_at(&root, g, true).unwrap();
+        assert_eq!(k.get_string("Shell").unwrap(), value_for(g));
+        assert_eq!(k.get_string(SHELL_BACKUP).unwrap(), "custom-shell.exe");
+
+        // Turning on again keeps the original backup intact.
+        set_at(&root, g, true).unwrap();
+        assert_eq!(k.get_string(SHELL_BACKUP).unwrap(), "custom-shell.exe");
+
+        // Turning off restores the backed-up shell and removes the backup value.
+        set_at(&root, g, false).unwrap();
+        assert_eq!(k.get_string("Shell").unwrap(), "custom-shell.exe");
+        assert!(k.get_string(SHELL_BACKUP).is_err());
+
+        // Without backup, turning off deletes Shell only when it matches our full guard path.
+        k.set_string("Shell", r"C:\Other\rustyfiles-shellguard.exe").unwrap();
+        set_at(&root, g, false).unwrap();
+        assert_eq!(k.get_string("Shell").unwrap(), r"C:\Other\rustyfiles-shellguard.exe");
+
+        k.set_string("Shell", value_for(g)).unwrap();
+        set_at(&root, g, false).unwrap();
+        assert!(k.get_string("Shell").is_err());
+
+        let _ = windows_registry::CURRENT_USER.remove_tree(&root);
     }
 }
