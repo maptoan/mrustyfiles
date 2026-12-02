@@ -350,7 +350,7 @@ mod tests {
 #[cfg(test)]
 mod open_files_tests {
     use super::{after, guard_open_files, quote_all};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn dropped_files_follow_the_programs_own_arguments_each_in_quotes() {
