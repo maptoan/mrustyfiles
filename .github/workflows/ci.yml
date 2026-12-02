@@ -69,7 +69,10 @@ jobs:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: Test (platform-independent crates)
-        run: cargo test -p rf-core -p rf-archive -p rf-nearby -p rustdecoder --locked
+        run: cargo test -p rf-core -p rf-archive -p rf-nearby --locked
+      # example soak_window của rustdecoder dùng module video chỉ có trên Windows nên job Linux chỉ chạy lib test.
+      - name: Test (rustdecoder lib)
+        run: cargo test -p rustdecoder --lib --locked
       - name: Test (velopack)
         run: cargo test --manifest-path vendor/velopack/Cargo.toml --lib --locked
       - name: i18n source check
