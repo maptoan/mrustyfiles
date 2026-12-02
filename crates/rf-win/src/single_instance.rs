@@ -591,7 +591,7 @@ mod app_tests {
                 None,
                 Some(&mut psd),
             )
-            .expect("GetSecurityInfo");
+            .ok().expect("GetSecurityInfo");
             assert!(!dacl.is_null());
 
             let mut info = ACL_SIZE_INFORMATION::default();
