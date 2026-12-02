@@ -83,8 +83,7 @@ pub fn add(
     if !inner.is_empty() {
         sanitize(&inner)?;
     }
-    let part = part_path(archive);
-    let mut items = collect(sources, &[archive.to_path_buf(), part])?;
+    let mut items = collect(sources, &[archive.to_path_buf()])?;
 
     // Names that already exist in the archive (files, folders and the folders they imply).
     let mut taken: HashSet<String> = HashSet::new();
@@ -167,6 +166,8 @@ fn valid_name(name: &str) -> Result<()> {
     let bad = name.is_empty()
         || name == "."
         || name == ".."
+        || name.bytes().all(|b| b == b"."[0] || b == b" "[0])
+        || super::is_windows_reserved(name)
         || name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control());
     if bad {
         bail!("Geçersiz ad");
@@ -280,11 +281,7 @@ fn ensure_editable(archive: &Path) -> Result<()> {
     Ok(())
 }
 
-fn part_path(archive: &Path) -> PathBuf {
-    let mut s = archive.to_path_buf().into_os_string();
-    s.push(".part");
-    PathBuf::from(s)
-}
+
 
 struct Info {
     removed: u64,
@@ -364,8 +361,7 @@ fn rewrite(
 ) -> Result<Info> {
     let _guard = EditGuard::acquire(archive)?;
     let kind = kind_of(archive).context("Desteklenmeyen arşiv türü")?;
-    let part = part_path(archive);
-    let _ = fs::remove_file(&part); // stale leftover of a crashed edit
+    let (part, file) = super::create_part(archive)?;
     let new_total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx {
         progress,
@@ -386,9 +382,9 @@ fn rewrite(
         r
     };
     let res = match kind {
-        Kind::Zip => rewrite_zip(archive, &part, opts, removed, &map, &items, &mut ctx),
-        Kind::SevenZ => rewrite_7z(archive, &part, opts, removed, &map, &items, &mut ctx),
-        _ => rewrite_tar(kind, archive, &part, removed, &map, &items, &mut ctx),
+        Kind::Zip => rewrite_zip(archive, file, opts, removed, &map, &items, &mut ctx),
+        Kind::SevenZ => rewrite_7z(archive, file, opts, removed, &map, &items, &mut ctx),
+        _ => rewrite_tar(kind, archive, file, removed, &map, &items, &mut ctx),
     };
     match res {
         Ok(n) if n == 0 && items.is_empty() && mapped.get() == 0 => {
@@ -412,7 +408,7 @@ fn rewrite(
 
 fn rewrite_zip(
     archive: &Path,
-    part: &Path,
+    file: File,
     opts: &Options,
     removed: &dyn Fn(&str) -> bool,
     map: &dyn Fn(&str) -> Option<String>,
@@ -456,7 +452,7 @@ fn rewrite_zip(
     } else {
         None
     };
-    let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, File::create(part)?));
+    let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, file));
     let mut n_removed = 0u64;
     for i in 0..za.len() {
         check(ctx)?;
@@ -478,7 +474,9 @@ fn rewrite_zip(
     for item in items {
         zip_put(&mut zw, item, 5, pw, ctx)?;
     }
-    zw.finish()?.flush()?;
+    let mut bw = zw.finish()?;
+    bw.flush()?;
+    bw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(n_removed)
 }
 
@@ -510,7 +508,7 @@ impl Read for Pump<'_, '_> {
 
 fn rewrite_7z(
     archive: &Path,
-    part: &Path,
+    file: File,
     opts: &Options,
     removed: &dyn Fn(&str) -> bool,
     map: &dyn Fn(&str) -> Option<String>,
@@ -537,7 +535,7 @@ fn rewrite_7z(
     }
     ctx.total += keep;
     let mut reader = sevenz_rust2::ArchiveReader::from_archive(ar, open_source(archive)?, sz_password(opts));
-    let mut sw = sevenz_rust2::ArchiveWriter::create(part).map_err(|e| anyhow::Error::new(e).context("7z oluşturulamadı"))?;
+    let mut sw = sevenz_rust2::ArchiveWriter::new(file).map_err(|e| anyhow::Error::new(e).context("7z oluşturulamadı"))?;
     sw.set_content_methods(sz_content_methods(5, if encrypted { opts.pw() } else { None }));
 
     let mut n_removed = 0u64;
@@ -580,14 +578,16 @@ fn rewrite_7z(
     for item in items {
         sz_put(&mut sw, item, ctx)?;
     }
-    sw.finish()?.flush()?;
+    let mut file = sw.finish()?;
+    file.flush()?;
+    file.sync_all()?;
     Ok(n_removed)
 }
 
 fn rewrite_tar(
     kind: Kind,
     archive: &Path,
-    part: &Path,
+    file: File,
     removed: &dyn Fn(&str) -> bool,
     map: &dyn Fn(&str) -> Option<String>,
     items: &[Item],
@@ -597,42 +597,44 @@ fn rewrite_tar(
     ctx.total += old_len;
     let counter = Rc::new(Cell::new(0u64));
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter.clone())?);
-    let out = BufWriter::with_capacity(CHUNK, File::create(part)?);
+    let out = BufWriter::with_capacity(CHUNK, file);
     let n: u64;
-    let finish: Box<dyn FnOnce() -> io::Result<()>>;
+    let finish: Box<dyn FnOnce() -> io::Result<BufWriter<File>>>;
     match kind {
         Kind::Tar => {
             let (k, out) = tar_copy(out, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || out.into_inner().map_err(|e| e.into_error())?.flush());
+            finish = Box::new(move || Ok(out));
         }
         Kind::TarGz => {
             let enc = flate2::write::GzEncoder::new(out, flate2::Compression::new(6));
             let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || enc.finish()?.flush());
+            finish = Box::new(move || enc.finish());
         }
         Kind::TarZst => {
             let enc = zstd::Encoder::new(out, zstd_level(5))?;
             let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || enc.finish()?.flush());
+            finish = Box::new(move || enc.finish());
         }
         Kind::TarXz => {
             let enc = lzma_rust2::XzWriter::new(out, lzma_rust2::XzOptions::with_preset(5))?;
             let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || enc.finish()?.flush());
+            finish = Box::new(move || enc.finish());
         }
         Kind::TarBz2 => {
             let enc = bzip2::write::BzEncoder::new(out, bzip2::Compression::new(6));
             let (k, enc) = tar_copy(enc, &mut ar, &counter, old_len, removed, map, items, ctx)?;
             n = k;
-            finish = Box::new(move || enc.finish()?.flush());
+            finish = Box::new(move || enc.finish());
         }
         _ => bail!("Bu arşiv biçimi düzenlenemez"),
     }
-    finish().context("Arşiv yazılamadı")?;
+    let mut bw = finish().context("Arşiv yazılamadı")?;
+    bw.flush().context("Arşiv yazılamadı")?;
+    bw.into_inner().map_err(|e| e.into_error())?.sync_all().context("Arşiv yazılamadı")?;
     Ok(n)
 }
 
@@ -662,6 +664,9 @@ fn tar_copy<W: Write, R: Read>(
             continue;
         }
         let new_name = map(&name).unwrap_or_else(|| name.clone());
+        if super::sanitize(&new_name)?.is_none() {
+            bail!("Geçersiz arşiv girdi adı: {new_name}");
+        }
         let mut h = e.header().clone();
         if t.is_symlink() || t.is_hard_link() {
             let target = e.link_name().context("Tar bağlantısı okunamadı")?.map(|l| l.into_owned());
@@ -742,6 +747,15 @@ mod tests {
         format!("{:#}", r.unwrap_err())
     }
 
+    fn has_part(arch: &Path) -> bool {
+        let dir = arch.parent().unwrap();
+        let prefix = format!("{}.part", arch.file_name().unwrap().to_string_lossy());
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+    }
+
     fn check_format(format: Option<Format>, name: &str) {
         let (out, arch) = build(format, name, None);
         let o = opts(None);
@@ -770,7 +784,7 @@ mod tests {
         // case-only change is allowed
         run_rename(&arch, "proje/z.txt", "Z.txt", &o).unwrap();
         assert!(names(&arch, &o).contains(&"proje/Z.txt".to_string()));
-        assert!(!part_path(&arch).exists());
+        assert!(!has_part(&arch));
 
         // create_dir
         create_dir(&arch, "proje", "klasor", &o, &mut |_| {}, &|| false).unwrap();
@@ -835,7 +849,7 @@ mod tests {
         let e = rename(&arch, "proje/a.txt", "q.txt", &opts(None), &mut |_| {}, &|| true).unwrap_err();
         assert!(e.downcast_ref::<Cancelled>().is_some());
         assert_eq!(fs::read(&arch).unwrap(), before);
-        assert!(!part_path(&arch).exists());
+        assert!(!has_part(&arch));
         let _ = fs::remove_dir_all(&out);
     }
 
@@ -906,6 +920,53 @@ mod tests {
         // Sequential edit after the guard drops must succeed.
         rename(&arch, "proje/b.txt", "d.txt", &opts(None), &mut |_| {}, &|| false).unwrap();
         assert!(names(&arch, &opts(None)).contains(&"proje/d.txt".to_string()));
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn existing_part_file_is_not_overwritten() {
+        let (out, arch) = build(Some(Format::Zip), "decoy.zip", None);
+        let mut decoy_s = arch.as_os_str().to_os_string();
+        decoy_s.push(".part");
+        let decoy = PathBuf::from(decoy_s);
+        fs::write(&decoy, b"decoy-data").unwrap();
+
+        run_rename(&arch, "proje/a.txt", "z.txt", &opts(None)).unwrap();
+        assert_eq!(fs::read(&decoy).unwrap(), b"decoy-data");
+        assert!(names(&arch, &opts(None)).contains(&"proje/z.txt".to_string()));
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn malicious_tar_entry_names_are_rejected() {
+        let (out, arch) = build(Some(Format::TarZst), "badtar.tar.zst", None);
+        let o = opts(None);
+        for bad in ["CON", "NUL.txt", "COM1", "...", "   ", "/etc/passwd", "../evil"] {
+            assert!(err(run_rename(&arch, "proje/a.txt", bad, &o)).contains("Geçersiz ad"), "{bad}");
+            assert!(err(create_dir(&arch, "proje", bad, &o, &mut |_| {}, &|| false)).contains("Geçersiz ad"), "{bad}");
+        }
+
+        // Also verify tar_copy rejects an existing tar containing a traversal path.
+        let bad_tar = out.join("trav.tar");
+        {
+            let mut h = tar::Header::new_gnu();
+            let path_bytes = b"../evil.txt";
+            h.as_mut_bytes()[..path_bytes.len()].copy_from_slice(path_bytes);
+            h.set_size(2);
+            h.set_mode(0o644);
+            h.set_cksum();
+            let mut f = File::create(&bad_tar).unwrap();
+            use std::io::Write;
+            f.write_all(h.as_bytes()).unwrap();
+            let mut data = [0u8; 512];
+            data[..2].copy_from_slice(b"hi");
+            f.write_all(&data).unwrap();
+            f.write_all(&[0u8; 1024]).unwrap();
+        }
+        let extra = out.join("ok.txt");
+        fs::write(&extra, b"ok").unwrap();
+        let e = add(&bad_tar, &[extra], "", &o, &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{e:#}").contains("Güvensiz") || format!("{e:#}").contains("yol"), "{e:#}");
         let _ = fs::remove_dir_all(&out);
     }
 }

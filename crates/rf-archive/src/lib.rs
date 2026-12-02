@@ -519,12 +519,16 @@ pub fn named_dir(archive: &Path, into: &Path) -> PathBuf {
 
 /// A device name of Windows (CON, NUL, COM1… with or without an extension) can't be a file:
 /// written as is it vanishes (NUL) or fails. Such a member is kept as `NUL_.txt`.
-fn windows_safe(comp: &str) -> String {
+pub(crate) fn is_windows_reserved(comp: &str) -> bool {
     let base = comp.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_uppercase();
     let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ((base.starts_with("COM") || base.starts_with("LPT")) && base.len() == 4 && matches!(base.as_bytes()[3], b'1'..=b'9'))
         || ((base.starts_with("COM") || base.starts_with("LPT")) && ["¹", "²", "³"].iter().any(|s| base[3..] == **s));
-    if !reserved {
+    reserved
+}
+
+fn windows_safe(comp: &str) -> String {
+    if !is_windows_reserved(comp) {
         return comp.to_string();
     }
     match comp.find('.') {
@@ -1465,24 +1469,26 @@ pub fn compress_with(
         Some(_) => unique_split_path(dest_archive),
         None => unique_path(dest_archive, true),
     };
-    let part = {
-        let mut s = final_path.clone().into_os_string();
-        s.push(".part");
-        PathBuf::from(s)
-    };
     if let Some(parent) = final_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let items = collect(sources, &[final_path.clone(), part.clone()])?;
+    let (part, file) = create_part(&final_path)?;
+    let items = match collect(sources, &[final_path.clone(), part.clone()]) {
+        Ok(items) => items,
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+    };
     let total: u64 = items.iter().map(|i| i.size).sum();
     let mut ctx = CompressCtx { progress, cancelled, done: 0, total, last_emit: 0, was_cancelled: false, current: String::new() };
 
     let res = match format {
-        Format::Zip => write_zip(&items, &part, level, password, &mut ctx),
-        Format::SevenZ => write_7z(&items, &part, level, password, opts.dict_size, &mut ctx),
-        Format::TarZst => write_tar_zst(&items, &part, level, &mut ctx),
-        Format::Tar => write_tar(&items, &part, &mut ctx),
-        Format::TarGz => write_tar_gz(&items, &part, level, &mut ctx),
+        Format::Zip => write_zip(&items, &part, file, level, password, &mut ctx),
+        Format::SevenZ => write_7z(&items, file, level, password, opts.dict_size, &mut ctx),
+        Format::TarZst => write_tar_zst(&items, file, level, &mut ctx),
+        Format::Tar => write_tar(&items, file, &mut ctx),
+        Format::TarGz => write_tar_gz(&items, file, level, &mut ctx),
     };
     match res {
         Ok(()) => {
@@ -1552,7 +1558,11 @@ fn split_into_volumes(part: &Path, final_path: &Path, size: u64, cancelled: &dyn
         let mut n = 1u32;
         while done < total {
             let path = name(n);
-            let mut out = File::create(&path).with_context(|| format!("Arşiv kaydedilemedi: {}", path.display()))?;
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .with_context(|| format!("Arşiv kaydedilemedi: {}", path.display()))?;
             written.push(path);
             let mut left = size.min(total - done);
             while left > 0 {
@@ -1566,6 +1576,7 @@ fn split_into_volumes(part: &Path, final_path: &Path, size: u64, cancelled: &dyn
                 done += want as u64;
             }
             out.flush()?;
+            out.sync_all()?;
             n += 1;
         }
         Ok(())
@@ -1630,16 +1641,39 @@ fn zip_put<W: Write + Seek>(
     Ok(())
 }
 
-fn write_zip(items: &[Item], part: &Path, level: u32, password: Option<&str>, ctx: &mut CompressCtx) -> Result<()> {
+pub(crate) fn create_part(target: &Path) -> Result<(PathBuf, File)> {
+    static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..1000 {
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let mut s = target.as_os_str().to_os_string();
+        s.push(format!(".part.{pid}.{nanos:08x}.{seq}"));
+        let part = PathBuf::from(s);
+        match fs::OpenOptions::new().read(true).write(true).create_new(true).open(&part) {
+            Ok(file) => return Ok((part, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("Oluşturulamadı: {}", part.display()))),
+        }
+    }
+    bail!("Geçici arşiv dosyası oluşturulamadı: {}", target.display())
+}
+
+fn write_zip(items: &[Item], part: &Path, file: File, level: u32, password: Option<&str>, ctx: &mut CompressCtx) -> Result<()> {
     // our parallel writer; a password needs WinZip AES from the zip crate
     if password.is_none() {
-        return zipwrite::write(items, part, level, ctx, false);
+        return zipwrite::write(items, part, file, level, ctx, false);
     }
-    let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, File::create(part)?));
+    let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, file));
     for item in items {
         zip_put(&mut zw, item, level, password, ctx)?;
     }
-    zw.finish()?.flush()?;
+    let mut bw = zw.finish()?;
+    bw.flush()?;
+    bw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(())
 }
 
@@ -1747,9 +1781,9 @@ pub const DICT_MAX: u64 = 1 << 30;
 /// means decoding everything.
 const SOLID_BLOCK: u64 = 1 << 30;
 
-fn write_7z(items: &[Item], part: &Path, level: u32, password: Option<&str>, dict: Option<u64>, ctx: &mut CompressCtx) -> Result<()> {
+fn write_7z(items: &[Item], file: File, level: u32, password: Option<&str>, dict: Option<u64>, ctx: &mut CompressCtx) -> Result<()> {
     use sevenz_rust2::{ArchiveEntry, SourceReader};
-    let mut sw = sevenz_rust2::ArchiveWriter::create(part).map_err(|e| anyhow::Error::new(e).context("7z oluşturulamadı"))?;
+    let mut sw = sevenz_rust2::ArchiveWriter::new(file).map_err(|e| anyhow::Error::new(e).context("7z oluşturulamadı"))?;
     sw.set_content_methods(sz_content_methods_mt(level, password, true, dict));
     // folders and empty files carry no data
     for item in items.iter().filter(|i| i.is_dir || i.size == 0) {
@@ -1782,7 +1816,9 @@ fn write_7z(items: &[Item], part: &Path, level: u32, password: Option<&str>, dic
         r.map_err(|e| anyhow::Error::new(e).context("7z'ye eklenemedi"))?;
         start = end;
     }
-    sw.finish()?.flush()?;
+    let mut file = sw.finish()?;
+    file.flush()?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -1808,8 +1844,8 @@ fn tar_put<W: Write>(tb: &mut tar::Builder<W>, item: &Item, ctx: &mut CompressCt
     Ok(())
 }
 
-fn write_tar_zst(items: &[Item], part: &Path, level: u32, ctx: &mut CompressCtx) -> Result<()> {
-    let mut enc = zstd::Encoder::new(BufWriter::with_capacity(CHUNK, File::create(part)?), zstd_level(level))?;
+fn write_tar_zst(items: &[Item], file: File, level: u32, ctx: &mut CompressCtx) -> Result<()> {
+    let mut enc = zstd::Encoder::new(BufWriter::with_capacity(CHUNK, file), zstd_level(level))?;
     let _ = enc.long_distance_matching(level >= 7);
     // zstd's own worker threads (it compresses jobs of ~a few MB in parallel)
     let _ = enc.multithread(std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16) as u32);
@@ -1818,26 +1854,32 @@ fn write_tar_zst(items: &[Item], part: &Path, level: u32, ctx: &mut CompressCtx)
         tar_put(&mut tb, item, ctx)?;
     }
     let enc = tb.into_inner()?;
-    enc.finish()?.flush()?;
+    let mut bw = enc.finish()?;
+    bw.flush()?;
+    bw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(())
 }
 
-fn write_tar(items: &[Item], part: &Path, ctx: &mut CompressCtx) -> Result<()> {
-    let mut tb = tar::Builder::new(BufWriter::with_capacity(CHUNK, File::create(part)?));
+fn write_tar(items: &[Item], file: File, ctx: &mut CompressCtx) -> Result<()> {
+    let mut tb = tar::Builder::new(BufWriter::with_capacity(CHUNK, file));
     for item in items {
         tar_put(&mut tb, item, ctx)?;
     }
-    tb.into_inner()?.flush()?;
+    let mut bw = tb.into_inner()?;
+    bw.flush()?;
+    bw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(())
 }
 
-fn write_tar_gz(items: &[Item], part: &Path, level: u32, ctx: &mut CompressCtx) -> Result<()> {
-    let enc = flate2::write::GzEncoder::new(BufWriter::with_capacity(CHUNK, File::create(part)?), flate2::Compression::new(level.min(9)));
+fn write_tar_gz(items: &[Item], file: File, level: u32, ctx: &mut CompressCtx) -> Result<()> {
+    let enc = flate2::write::GzEncoder::new(BufWriter::with_capacity(CHUNK, file), flate2::Compression::new(level.min(9)));
     let mut tb = tar::Builder::new(enc);
     for item in items {
         tar_put(&mut tb, item, ctx)?;
     }
-    tb.into_inner()?.finish()?.flush()?;
+    let mut bw = tb.into_inner()?.finish()?;
+    bw.flush()?;
+    bw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     Ok(())
 }
 
