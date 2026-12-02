@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use gpui_kit::AppContext;
 use rf_core::{Entry, EntryKind};
 
 use crate::t;
@@ -469,7 +470,7 @@ fn estimated_selected_bytes(paths: &[PathBuf]) -> u64 {
             continue;
         }
         let Some((a, inner)) = split(p) else { continue };
-        let inner_str = inner.to_string_lossy().replace("\\", "/").trim_matches("/").to_string();
+        let inner_str = inner.to_string_lossy().replace("\\", "/").trim_matches('/').to_string();
         match groups.iter_mut().find(|g| g.0 == a) {
             Some(g) => g.1.push(inner_str),
             None => groups.push((a, vec![inner_str])),
@@ -480,7 +481,7 @@ fn estimated_selected_bytes(paths: &[PathBuf]) -> u64 {
         let Ok(l) = listing(&archive) else { continue };
         for e in l.iter() {
             let ep = e.path.replace("\\", "/");
-            let ep = ep.trim_matches("/");
+            let ep = ep.trim_matches('/');
             let matched = inners.iter().any(|sel| {
                 sel.is_empty()
                     || ep == sel
@@ -500,8 +501,10 @@ fn confirm_temp_space(
     max_bytes: u64,
     proceed: impl Fn(&mut gpui_kit::App) + 'static,
 ) {
+    let proceed = std::rc::Rc::new(proceed);
     if est > max_bytes {
         if let Some(w) = cx.active_window() {
+            let proceed_btn = proceed.clone();
             let shown = w
                 .update(cx, |_, window, cx| {
                     crate::prompt::show(
@@ -519,7 +522,7 @@ fn confirm_temp_space(
                                 crate::i18n::tx("Yine de çıkar", "Extract anyway"),
                                 crate::prompt::Kind::Primary,
                                 move |_, _, cx| {
-                                    proceed(cx);
+                                    proceed_btn(cx);
                                     Ok(())
                                 },
                             ),
@@ -578,9 +581,11 @@ fn confirm_dangerous_open(
     paths: &[PathBuf],
     proceed: impl Fn(&mut gpui_kit::App) + 'static,
 ) {
+    let proceed = std::rc::Rc::new(proceed);
     let names = dangerous_executable_names(paths);
     if !names.is_empty() {
         if let Some(w) = cx.active_window() {
+            let proceed_btn = proceed.clone();
             let list = names.join(", ");
             let msg = format!(
                 "{}\n\n{list}",
@@ -600,7 +605,7 @@ fn confirm_dangerous_open(
                                 crate::i18n::tx("Yine de aç", "Open anyway"),
                                 crate::prompt::Kind::Primary,
                                 move |_, _, cx| {
-                                    proceed(cx);
+                                    proceed_btn(cx);
                                     Ok(())
                                 },
                             ),
