@@ -422,7 +422,9 @@ mod com {
             struct Shown<'a>(&'a RefCell<State>);
             impl Drop for Shown<'_> {
                 fn drop(&mut self) {
-                    self.0.borrow_mut().showing_owner = None;
+                    if let Ok(mut st) = self.0.try_borrow_mut() {
+                        st.showing_owner = None;
+                    }
                 }
             }
             let _shown = Shown(&self.st);
@@ -445,11 +447,23 @@ mod com {
                 let front = unsafe { GetForegroundWindow() } == owner;
                 crate::log(&format!("show: {:?}, owner {:?} of process {pid}, owner in front: {front}", req.mode, owner.0));
             }
-            if has_owner {
+            struct OwnerGuard(Option<HWND>);
+            impl Drop for OwnerGuard {
+                fn drop(&mut self) {
+                    if let Some(hwnd) = self.0 {
+                        unsafe {
+                            let _ = EnableWindow(hwnd, true);
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                    }
+                }
+            }
+            let _owner_guard = OwnerGuard(has_owner.then(|| {
                 unsafe {
                     let _ = EnableWindow(owner, false);
                 }
-            }
+                owner
+            }));
             // Windows' dialog tells its event sinks that its first folder is in place (OnFolderChange) as it opens. Firefox's input
             // protection (FileDialogInputProtector) refuses any OnFileOk that comes before that, or within its delay after it, with
             // S_FALSE: without this every pick in Firefox was refused (issue 116). Told now, before the user is asked.
