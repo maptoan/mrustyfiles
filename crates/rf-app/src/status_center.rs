@@ -1003,13 +1003,19 @@ fn transfer_inner(
         start_with(
             cx,
             title,
-            move |_| {
+            move |t| {
                 noted.note(kind, &sources, &dest);
+                let verify = kind == Transfer::Move;
+                let mut uploaded = Vec::new();
                 for s in &sources {
-                    rf_win::ftp::upload_tree(s, &url)?;
+                    match rf_win::ftp::upload_tree_with(s, &url, t.ask.as_deref(), verify)? {
+                        rf_win::ftp::UploadOutcome::Cancelled => return Ok(false),
+                        rf_win::ftp::UploadOutcome::Uploaded => uploaded.push(s.clone()),
+                        rf_win::ftp::UploadOutcome::Skipped => {}
+                    }
                 }
-                if kind == Transfer::Move {
-                    fileops::delete(&sources, false)?;
+                if kind == Transfer::Move && !uploaded.is_empty() {
+                    fileops::delete(&uploaded, false)?;
                 }
                 Ok(true)
             },

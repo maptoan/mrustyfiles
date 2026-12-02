@@ -3,6 +3,7 @@
 pub mod addrcmd;
 pub mod entry;
 pub mod format;
+pub mod ftp;
 pub mod history;
 pub mod hotkey;
 pub mod namefilter;
