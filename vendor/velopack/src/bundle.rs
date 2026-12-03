@@ -128,8 +128,8 @@ impl BundleZip<'_> {
         let mut archive = self.zip.borrow_mut();
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = file.name();
-                if predicate(name) {
+                let Ok(name) = file.name() else { continue; };
+                if predicate(&name) {
                     return Some(i);
                 }
             }
@@ -232,7 +232,7 @@ impl BundleZip<'_> {
         let mut archive = self.zip.borrow_mut();
         for i in 0..archive.len() {
             let file = archive.by_index(i)?;
-            let key = file.name();
+            let key = file.name()?;
             files.push(key.to_string());
         }
         Ok(files)
@@ -277,9 +277,10 @@ impl BundleZip<'_> {
         let mut archive = self.zip.borrow_mut();
         let stub_suffix = "_ExecutionStub.exe";
         for i in 0..archive.len() {
-            let name = match archive.by_index(i) {
-                Ok(f) => f.name().to_string(),
-                Err(_) => continue,
+            let name = {
+                let Ok(file) = archive.by_index(i) else { continue; };
+                let Ok(name) = file.name() else { continue; };
+                name.to_string()
             };
             let file_name = match name.rsplit(&['/', '\\']).next() {
                 Some(n) if n.ends_with(stub_suffix) => n.to_string(),
