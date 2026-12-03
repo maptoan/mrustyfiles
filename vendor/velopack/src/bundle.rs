@@ -657,3 +657,79 @@ Notes with special chars: & < > " '
     assert_eq!(manifest.channel, "stable");
     assert!(manifest.release_notes.contains("& < > \" '"));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn test_find_zip_file_matches_and_misses() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("lib/net45/app.dll", opts).unwrap();
+            zip.write_all(b"dll").unwrap();
+            zip.start_file("MyApp.nuspec", opts).unwrap();
+            zip.write_all(b"nuspec").unwrap();
+            zip.start_file("Squirrel.exe", opts).unwrap();
+            zip.write_all(b"exe").unwrap();
+            zip.finish().unwrap();
+        }
+        let data = buf.into_inner();
+        let bundle = load_bundle_from_memory(&data).unwrap();
+        assert_eq!(bundle.find_zip_file(|n| n.ends_with(".nuspec")), Some(1));
+        assert_eq!(bundle.find_zip_file(|n| n.ends_with("Squirrel.exe")), Some(2));
+        assert_eq!(bundle.find_zip_file(|n| n.ends_with("missing.txt")), None);
+    }
+
+    #[test]
+    fn test_get_file_names_preserves_order_and_cp437() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("first.txt", opts).unwrap();
+            zip.write_all(b"1").unwrap();
+            let cp437_opts = SimpleFileOptions::default().name(b"cp437_\x81.txt");
+            zip.start_file_with_options(cp437_opts).unwrap();
+            zip.write_all(b"2").unwrap();
+            zip.start_file("third.txt", opts).unwrap();
+            zip.write_all(b"3").unwrap();
+            zip.finish().unwrap();
+        }
+        let data = buf.into_inner();
+        let bundle = load_bundle_from_memory(&data).unwrap();
+        let names = bundle.get_file_names().unwrap();
+        assert_eq!(names.len(), 3);
+        assert_eq!(names[0], "first.txt");
+        assert!(names[1].contains("\u{00fc}"));
+        assert_eq!(names[1], "cp437_\u{00fc}.txt");
+        assert_eq!(names[2], "third.txt");
+    }
+
+    #[test]
+    fn test_extract_stubs_to_dir_extracts_only_stubs() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("lib/net45/regular.dll", opts).unwrap();
+            zip.write_all(b"regular").unwrap();
+            zip.start_file("lib/net45/MyApp_ExecutionStub.exe", opts).unwrap();
+            zip.write_all(b"stub-bytes").unwrap();
+            zip.finish().unwrap();
+        }
+        let data = buf.into_inner();
+        let bundle = load_bundle_from_memory(&data).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        bundle.extract_stubs_to_dir(tmp.path()).unwrap();
+        let extracted = tmp.path().join("MyApp.exe");
+        assert!(extracted.exists());
+        assert_eq!(std::fs::read(&extracted).unwrap(), b"stub-bytes");
+        assert!(!tmp.path().join("regular.dll").exists());
+        assert!(!tmp.path().join("MyApp_ExecutionStub.exe").exists());
+    }
+}
